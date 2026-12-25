@@ -20,8 +20,8 @@ A lightweight (~3.5 MB), native, zero-dependency external display & desktop audi
 
 ## 安装与首次打开 / Download & Install
 
-1. 前往本仓库右侧的 **[Releases](../../releases)** 下载最新的 `NanoDisplay-v1.0.0-AppleSilicon.zip`；
-2. 解压后将 `NanoDisplay.app` 拖入「**应用程序（Applications）**」文件夹；
+1. 前往本仓库右侧的 **[Releases](../../releases)** 下载最新的 `NanoDisplay-v1.0.0-AppleSilicon.dmg`；
+2. 双击挂载 `.dmg` 安装包，将 `NanoDisplay.app` 拖入右侧的 **「Applications（应用程序）」** 文件夹；
 3. **首次打开放行说明**：由于个人免费开源项目未购买苹果付费公证（Notarization），首次双击如遇 macOS 提示「无法验证开发者」，任选以下一种方式放行一次即可永久正常使用：
    - **方式 A（图形界面）**：点「完成」关闭提示 → 打开「**系统设置 → 隐私与安全性**」→ 下滑找到「已阻止使用 NanoDisplay」→ 点击 **「仍要打开」**；
    - **方式 B（终端一行命令）**：
