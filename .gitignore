@@ -1,0 +1,16 @@
+# Build artifacts & SwiftPM caches
+.build/
+.swiftpm/
+Package.resolved
+NanoDisplay.app/
+*.dmg
+*.zip
+
+# macOS & IDE
+.DS_Store
+.AppleDouble
+.LSOverride
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
