@@ -1,9 +1,18 @@
 import SwiftUI
 import CoreGraphics
 
+extension Notification.Name {
+    static let nanoDisplayOpenGeneralSettings = Notification.Name("nanoDisplayOpenGeneralSettings")
+    static let nanoDisplayOpenUpdatesTab = Notification.Name("nanoDisplayOpenUpdatesTab")
+    static let nanoDisplayOpenMultiDisplayTab = Notification.Name("nanoDisplayOpenMultiDisplayTab")
+}
+
 enum SidebarItem: Hashable {
     case display(CGDirectDisplayID)
+    case multiDisplay
     case sound
+    case feedback
+    case updates
     case general
 }
 
@@ -11,12 +20,16 @@ struct MainSettingsWindow: View {
     @ObservedObject var appState: AppState
     @ObservedObject var settings: AppSettings
     @ObservedObject private var mediaKeys = MediaKeyController.shared
+    @ObservedObject private var updater = UpdateManager.shared
+    @ObservedObject private var diagnostics = DiagnosticsManager.shared
+    @ObservedObject private var l10n = LocalizationManager.shared
     @State private var selection: SidebarItem? = nil
+    @State private var hoveredFooterItem: SidebarItem? = nil
 
     var body: some View {
         NavigationSplitView {
             sidebar
-                .navigationSplitViewColumnWidth(min: 220, ideal: 230, max: 260)
+                .navigationSplitViewColumnWidth(min: 204, ideal: 216, max: 244)
         } detail: {
             VStack(spacing: 0) {
                 if !mediaKeys.isAccessibilityGranted {
@@ -35,14 +48,26 @@ struct MainSettingsWindow: View {
             }
             .animation(.spring(response: 0.28, dampingFraction: 0.85), value: appState.statusBanner?.message)
         }
-        .frame(minWidth: 840, minHeight: 580)
+        .frame(minWidth: 780, minHeight: 540)
         .onAppear {
-            if selection == nil {
+            if updater.shouldFocusUpdateSection {
+                selection = .updates
+                updater.shouldFocusUpdateSection = false
+            } else if updater.shouldOpenGeneralForPostUpgrade {
+                selection = .general
+                updater.shouldOpenGeneralForPostUpgrade = false
+            } else if selection == nil {
                 if let first = appState.selectedDisplay ?? appState.displays.first {
                     selection = .display(first.id)
                 } else {
                     selection = .sound
                 }
+            }
+        }
+        .onChange(of: updater.shouldFocusUpdateSection) { _, shouldFocus in
+            if shouldFocus {
+                selection = .updates
+                updater.shouldFocusUpdateSection = false
             }
         }
         .onChange(of: appState.displays) { _, fresh in
@@ -52,105 +77,305 @@ struct MainSettingsWindow: View {
                 } else {
                     selection = .sound
                 }
+            } else if selection == .multiDisplay, fresh.count <= 1 {
+                if let first = fresh.first {
+                    selection = .display(first.id)
+                } else {
+                    selection = .sound
+                }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .nanoDisplayOpenGeneralSettings)) { _ in
+            selection = .general
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .nanoDisplayOpenUpdatesTab)) { _ in
+            selection = .updates
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .nanoDisplayOpenMultiDisplayTab)) { _ in
+            if appState.displays.count > 1 {
+                selection = .multiDisplay
+            }
+        }
+    }
+
+    private var hasPendingUpdateBadge: Bool {
+        switch updater.state {
+        case .available, .paused, .readyToInstall:
+            return true
+        default:
+            return false
         }
     }
 
     private var sidebar: some View {
-        List(selection: $selection) {
-            Section("已连接显示器") {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 2) {
+                if appState.displays.count > 1 {
+                    sidebarMultiDisplayRow
+                        .padding(.bottom, 8)
+                }
+
+                sidebarSectionHeader(l10n.localized("sidebar.connected_displays"))
+
                 if appState.displays.isEmpty {
-                    Text("未检测到显示器")
+                    Text(l10n.localized("sidebar.no_display"))
                         .foregroundStyle(.secondary)
-                        .font(.caption)
+                        .font(.callout)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
                 } else {
                     ForEach(appState.displays) { display in
-                        let isSelected = (selection == .display(display.id))
-                        HStack(spacing: 10) {
-                            sidebarIconBadge(
-                                systemName: display.isBuiltin ? "laptopcomputer" : "display",
-                                topColor: Color(red: 0.40, green: 0.54, blue: 0.69),
-                                bottomColor: Color(red: 0.29, green: 0.43, blue: 0.58),
-                                isSelected: isSelected
-                            )
-
-                            VStack(alignment: .leading, spacing: 1.5) {
-                                HStack(spacing: 5) {
-                                    Text(settings.displayTitle(for: display))
-                                        .font(.subheadline.weight(.medium))
-                                        .lineLimit(1)
-                                    if appState.displays.count > 1 && display.isMain {
-                                        Text("主")
-                                            .font(.system(size: 9, weight: .bold))
-                                            .fixedSize(horizontal: true, vertical: false)
-                                            .padding(.horizontal, 4)
-                                            .padding(.vertical, 0.5)
-                                            .background(
-                                                isSelected ? Color.white.opacity(0.24) : Color.primary.opacity(0.10),
-                                                in: Capsule()
-                                            )
-                                            .foregroundStyle(isSelected ? .white : .secondary)
-                                    }
-                                }
-                                if let cur = display.currentMode {
-                                    Text("\(cur.resolutionLabel) · \(cur.refreshLabel)")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(isSelected ? Color.white.opacity(0.84) : .secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                        }
-                        .padding(.vertical, 3)
-                        .tag(SidebarItem.display(display.id))
+                        sidebarDisplayRow(display)
                     }
                 }
-            }
 
-            Section("通用") {
-                let soundSelected = (selection == .sound)
-                HStack(spacing: 10) {
-                    sidebarIconBadge(
-                        systemName: "speaker.wave.2.fill",
-                        topColor: Color(red: 0.36, green: 0.65, blue: 0.59),
-                        bottomColor: Color(red: 0.26, green: 0.54, blue: 0.48),
-                        isSelected: soundSelected
-                    )
-                    Text("声音")
-                        .font(.subheadline.weight(soundSelected ? .medium : .regular))
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .padding(.vertical, 2)
-                .tag(SidebarItem.sound)
+                sidebarSectionHeader(l10n.localized("sidebar.general_section"))
+                    .padding(.top, 10)
 
-                let generalSelected = (selection == .general)
-                HStack(spacing: 10) {
-                    sidebarIconBadge(
-                        systemName: "gearshape.fill",
-                        topColor: Color(red: 0.49, green: 0.53, blue: 0.58),
-                        bottomColor: Color(red: 0.37, green: 0.40, blue: 0.45),
-                        isSelected: generalSelected
-                    )
-                    Text("偏好设置")
-                        .font(.subheadline.weight(generalSelected ? .medium : .regular))
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .padding(.vertical, 2)
-                .tag(SidebarItem.general)
+                sidebarFooterRow(
+                    item: .sound,
+                    icon: "speaker.wave.2.fill",
+                    title: l10n.localized("sidebar.sound"),
+                    badgeText: nil,
+                    showAlertDot: false
+                )
+
+                Spacer(minLength: 0)
             }
+            .padding(.horizontal, 9)
+            .padding(.top, 10)
+            .padding(.bottom, 10)
+
+            Divider()
+                .opacity(0.55)
+                .padding(.horizontal, 12)
+
+            // Pinned bottom-left utility navigation: 问题反馈 -> 更新 -> 设置
+            VStack(spacing: 2) {
+                sidebarFooterRow(
+                    item: .feedback,
+                    icon: "stethoscope",
+                    title: l10n.localized("sidebar.feedback"),
+                    badgeText: nil,
+                    showAlertDot: diagnostics.hasUnreadDiagnosticAlert
+                )
+
+                sidebarFooterRow(
+                    item: .updates,
+                    icon: "arrow.down.circle",
+                    title: l10n.localized("sidebar.updates"),
+                    badgeText: hasPendingUpdateBadge ? l10n.localized("sidebar.update_badge_new") : nil,
+                    showAlertDot: false
+                )
+
+                sidebarFooterRow(
+                    item: .general,
+                    icon: "gearshape.fill",
+                    title: l10n.localized("sidebar.preferences"),
+                    badgeText: nil,
+                    showAlertDot: false
+                )
+            }
+            .padding(.horizontal, 9)
+            .padding(.top, 6)
+            .padding(.bottom, 10)
         }
-        .listStyle(.sidebar)
+    }
+
+    private func sidebarSectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 9)
+            .padding(.top, 4)
+            .padding(.bottom, 3)
+    }
+
+    private var sidebarMultiDisplayRow: some View {
+        let isSelected = (selection == .multiDisplay)
+        let isHovered = (hoveredFooterItem == .multiDisplay)
+        let syncedCount = appState.activeSyncDisplays.count
+
+        return Button {
+            selection = .multiDisplay
+        } label: {
+            HStack(spacing: 9) {
+                sidebarIconBadge(systemName: "rectangle.2.swap", isSelected: isSelected)
+                Text(l10n.localized("sidebar.multi_display"))
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Color.white : Color.primary)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 4)
+                if syncedCount >= 2 {
+                    Text("\(syncedCount)")
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(
+                            isSelected ? Color.white.opacity(0.24) : Color.accentColor.opacity(0.14),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(isSelected ? Color.white : Color.accentColor)
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 30)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? Color.accentColor
+                            : (isHovered ? Color.primary.opacity(0.06) : Color.clear)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            hoveredFooterItem = hovering ? .multiDisplay : (hoveredFooterItem == .multiDisplay ? nil : hoveredFooterItem)
+        }
+    }
+
+    private func sidebarDisplayRow(_ display: DisplayInfo) -> some View {
+        let item = SidebarItem.display(display.id)
+        let isSelected = (selection == item)
+        let isHovered = (hoveredFooterItem == item)
+
+        return Button {
+            selection = item
+        } label: {
+            HStack(spacing: 10) {
+                sidebarIconBadge(
+                    systemName: display.isBuiltin ? "laptopcomputer" : "display",
+                    isSelected: isSelected
+                )
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    HStack(spacing: 5) {
+                        Text(settings.displayTitle(for: display))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(isSelected ? Color.white : Color.primary)
+                            .lineLimit(1)
+                        if appState.displays.count > 1 && display.isMain {
+                            Text(l10n.localized("sidebar.main_badge"))
+                                .font(.system(size: 9.5, weight: .bold))
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 0.5)
+                                .background(
+                                    isSelected ? Color.white.opacity(0.24) : Color.primary.opacity(0.10),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(isSelected ? .white : .secondary)
+                        }
+                        if appState.displays.count > 1 && display.isMirrored {
+                            Text(l10n.localized("sidebar.mirror_badge"))
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 0.5)
+                                .background(
+                                    isSelected ? Color.white.opacity(0.24) : Color.accentColor.opacity(0.13),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(isSelected ? .white : Color.accentColor)
+                        }
+                    }
+                    if let cur = display.currentMode {
+                        Text("\(cur.resolutionLabel) · \(cur.refreshLabel)")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(isSelected ? Color.white.opacity(0.86) : .secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? Color.accentColor
+                            : (isHovered ? Color.primary.opacity(0.06) : Color.clear)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            hoveredFooterItem = hovering ? item : (hoveredFooterItem == item ? nil : hoveredFooterItem)
+        }
+    }
+
+    private func sidebarFooterRow(
+        item: SidebarItem,
+        icon: String,
+        title: String,
+        badgeText: String?,
+        showAlertDot: Bool
+    ) -> some View {
+        let isSelected = (selection == item)
+        let isHovered = (hoveredFooterItem == item)
+
+        return Button {
+            selection = item
+        } label: {
+            HStack(spacing: 9) {
+                sidebarIconBadge(systemName: icon, isSelected: isSelected)
+                Text(title)
+                    .font(.system(size: 13, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? Color.white : Color.primary)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 4)
+
+                if let badgeText {
+                    Text(badgeText)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1)
+                        .background(
+                            isSelected ? Color.white.opacity(0.24) : Color.accentColor.opacity(0.15),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(isSelected ? Color.white : Color.accentColor)
+                } else if showAlertDot {
+                    Circle()
+                        .fill(isSelected ? Color.white.opacity(0.85) : Color.orange)
+                        .frame(width: 6.5, height: 6.5)
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? Color.accentColor
+                            : (isHovered ? Color.primary.opacity(0.06) : Color.clear)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            hoveredFooterItem = hovering ? item : (hoveredFooterItem == item ? nil : hoveredFooterItem)
+        }
     }
 
     private func sidebarIconBadge(
         systemName: String,
-        topColor: Color,
-        bottomColor: Color,
         isSelected: Bool
     ) -> some View {
-        // Crisp flat minimal icon (muted neutral when unselected, clean pure white inversion when selected)
         Image(systemName: systemName)
             .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.62))
+            .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.65))
             .frame(width: 20, height: 20, alignment: .center)
     }
 
@@ -163,8 +388,14 @@ struct MainSettingsWindow: View {
             } else {
                 emptyDisplayView
             }
+        case .multiDisplay:
+            MultiDisplaySyncTabView(appState: appState, settings: settings)
         case .sound:
             SoundTabView(appState: appState, settings: settings)
+        case .feedback:
+            FeedbackTabView(appState: appState)
+        case .updates:
+            UpdateTabView(appState: appState, settings: settings)
         case .general:
             GeneralTabView(appState: appState, settings: settings)
         case nil:
@@ -178,22 +409,32 @@ struct MainSettingsWindow: View {
 
     private var permissionTopBar: some View {
         HStack(spacing: 10) {
-            Image(systemName: "keyboard.badge.ellipsis")
-                .foregroundStyle(Color.accentColor)
-            Text("开启系统键盘控制权限后，即可直接用键盘按键调节外接屏幕音量与亮度")
-                .font(.caption)
-            Spacer()
-            Button {
-                mediaKeys.openAccessibilitySettings()
-            } label: {
-                Text("前往系统设置开启").fixedSize(horizontal: true, vertical: false)
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 22, height: 22)
+
+            Text(
+                updater.needsPostUpgradeAccessibilityReauth
+                    ? l10n.localized("perm.banner.reauth", DiagnosticsManager.shortVersion)
+                    : l10n.localized("perm.banner.guide")
+            )
+            .font(.system(size: 13))
+
+            Spacer(minLength: 6)
+
+            if updater.needsPostUpgradeAccessibilityReauth {
+                NanoActionButton(l10n.localized("perm.banner.reset_btn"), role: .primary, height: 25) {
+                    mediaKeys.resetStalePermissionAndOpenSettings()
+                }
+            } else {
+                NanoActionButton(l10n.localized("perm.banner.open_btn"), role: .primary, height: 25) {
+                    mediaKeys.openAccessibilitySettings()
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .background(Color.accentColor.opacity(0.10))
+        .padding(.vertical, 8)
+        .background((updater.needsPostUpgradeAccessibilityReauth ? Color.orange : Color.accentColor).opacity(0.11))
     }
 
     private var emptyDisplayView: some View {
@@ -201,12 +442,10 @@ struct MainSettingsWindow: View {
             Image(systemName: "display.trianglebadge.exclamationmark")
                 .font(.system(size: 36))
                 .foregroundStyle(.secondary)
-            Text("未检测到在线显示器")
+            Text(l10n.localized("empty.no_online_display"))
                 .font(.headline)
-            Button {
+            NanoActionButton(l10n.localized("empty.rescan"), systemImage: "arrow.clockwise", role: .secondary, height: 26) {
                 appState.refreshDisplays(readDDC: true)
-            } label: {
-                Text("重新扫描").fixedSize(horizontal: true, vertical: false)
             }
         }
     }
@@ -215,20 +454,15 @@ struct MainSettingsWindow: View {
         HStack {
             Image(systemName: "clock.arrow.circlepath")
                 .foregroundStyle(.orange)
-            Text("分辨率已切换，\(appState.revertCountdownSeconds) 秒后将自动恢复原分辨率")
-                .font(.subheadline)
+            Text(l10n.localized("revert.banner.text", appState.revertCountdownSeconds))
+                .font(.body)
             Spacer()
-            Button {
+            NanoActionButton(l10n.localized("revert.banner.revert"), role: .secondary, height: 25) {
                 appState.revertPendingModeSwitch()
-            } label: {
-                Text("恢复原分辨率").fixedSize(horizontal: true, vertical: false)
             }
-            Button {
+            NanoActionButton(l10n.localized("revert.banner.keep"), role: .primary, height: 25) {
                 appState.confirmPendingModeSwitch()
-            } label: {
-                Text("保留新设置").fixedSize(horizontal: true, vertical: false)
             }
-            .buttonStyle(.borderedProminent)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -238,20 +472,21 @@ struct MainSettingsWindow: View {
     private func toastBar(message: String, isError: Bool) -> some View {
         HStack(spacing: 8) {
             Image(systemName: isError ? "xmark.circle.fill" : "checkmark.circle.fill")
+                .font(.system(size: 14))
                 .foregroundStyle(isError ? .red : .green)
             Text(message)
-                .font(.caption)
+                .font(.system(size: 13))
             Spacer()
             Button {
                 appState.statusBanner = nil
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption2)
+                    .font(.system(size: 11, weight: .medium))
             }
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.vertical, 9)
         .background((isError ? Color.red : Color.green).opacity(0.12))
     }
 }

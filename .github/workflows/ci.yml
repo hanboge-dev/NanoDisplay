@@ -1,0 +1,25 @@
+name: macOS CI (macOS 15 / Xcode 16)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Swift & macOS SDK versions
+        run: |
+          swift --version
+          xcrun --show-sdk-version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build Universal release binary (arm64 + x86_64)
+        run: swift build -c release --arch arm64 --arch x86_64

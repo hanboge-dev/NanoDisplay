@@ -24,12 +24,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var suppressAutoCloseUntil: Date = .distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DiagnosticsManager.shared.markSessionStarted()
+        DiagnosticsManager.shared.startWatchdog()
         let appState = AppState.shared
         let settings = AppSettings.shared
 
+        setupMainMenu()
         setupMenuPanel(appState: appState, settings: settings)
         setupStatusItem(visible: settings.showMenuBarIcon)
         MediaKeyController.shared.syncWithSettings()
+        UpdateManager.shared.handleAppLaunch()
+
+        if UpdateManager.shared.upgradedFromVersion != nil {
+            let newVer = DiagnosticsManager.shortVersion
+            if UpdateManager.shared.needsPostUpgradeAccessibilityReauth {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    self?.openSettingsWindow()
+                    appState.showBanner("已更新至 v\(newVer)，请点击上方按钮刷新键盘权限", isError: false)
+                }
+            } else {
+                appState.showBanner("已成功更新至 v\(newVer)", isError: false)
+            }
+        }
 
         appState.onLayoutAffectingStateChanged = { [weak self] in
             self?.resizeMenuPanelIfVisible()
@@ -46,6 +62,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             .store(in: &cancellables)
 
+        LocalizationManager.shared.$resolvedLanguage
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.setupMainMenu()
+                self?.settingsWindow?.title = L("app.settings_window_title")
+                self?.resizeMenuPanelIfVisible()
+            }
+            .store(in: &cancellables)
+
         NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -59,13 +85,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.isTrackingPopupMenu = true
+                self?.suppressAutoCloseUntil = max(
+                    self?.suppressAutoCloseUntil ?? .distantPast,
+                    Date().addingTimeInterval(0.6)
+                )
             }
             .store(in: &cancellables)
 
         NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                self?.isTrackingPopupMenu = false
+                guard let self else { return }
+                self.isTrackingPopupMenu = false
+                // Give macOS time to finish dispatching the NSMenu action (e.g., 144Hz -> 120Hz switch)
+                // and return focus back to our floating panel without closing it.
+                self.suppressAutoCloseUntil = max(
+                    self.suppressAutoCloseUntil,
+                    Date().addingTimeInterval(0.55)
+                )
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+                    guard let self, let panel = self.menuPanel, panel.isVisible else { return }
+                    NSRunningApplication.current.activate(options: [])
+                    panel.makeKeyAndOrderFront(nil)
+                }
             }
             .store(in: &cancellables)
     }
@@ -77,6 +119,54 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        DiagnosticsManager.shared.markCleanExit()
+    }
+
+    // MARK: - Native App Main Menu (Required so top-left  Apple Menu & Cmd+C/V/W/Q work when Settings is active)
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu(title: "MainMenu")
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "NanoDisplay")
+        appMenu.addItem(withTitle: L("menu.about"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let hideItem = appMenu.addItem(withTitle: L("menu.hide"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        hideItem.keyEquivalentModifierMask = [.command]
+        let hideOthersItem = appMenu.addItem(withTitle: L("menu.hide_others"), action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthersItem.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: L("menu.show_all"), action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: L("menu.quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: L("menu.edit"))
+        editMenu.addItem(withTitle: L("menu.undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = editMenu.addItem(withTitle: L("menu.redo"), action: Selector(("redo:")), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: L("menu.cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: L("menu.copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: L("menu.paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: L("menu.select_all"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: L("menu.window"))
+        windowMenu.addItem(withTitle: L("menu.close_window"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: L("menu.minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: L("menu.zoom"), action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
     }
 
     // MARK: - Arrow-Free Floating Glass Panel (Control Center Style)
@@ -97,7 +187,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panelHostingController = hosting
 
         let panel = FloatingMenuPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 308, height: 380),
+            contentRect: NSRect(x: 0, y: 0, width: 316, height: 380),
             styleMask: [.borderless],
             backing: .buffered,
             defer: true
@@ -120,7 +210,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
                 if let button = item.button {
                     button.image = makeMenuBarNDIcon()
-                    button.toolTip = "NanoDisplay (ND)"
+                    button.toolTip = "NanoDisplay"
                     button.sendAction(on: [.leftMouseDown])
                     button.action = #selector(toggleMenuPanel(_:))
                     button.target = self
@@ -253,8 +343,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Sync live native brightness instantaneously and keep syncing while visible
         AppState.shared.startLiveBrightnessSync()
 
-        let targetSize = hosting.sizeThatFits(in: CGSize(width: 308, height: 640))
-        let panelWidth: CGFloat = 308
+        let panelWidth: CGFloat = 316
+        let targetSize = hosting.sizeThatFits(in: CGSize(width: panelWidth, height: 640))
         let panelHeight = max(200, min(ceil(targetSize.height), 600))
         let size = NSSize(width: panelWidth, height: panelHeight)
         hosting.preferredContentSize = size
@@ -289,17 +379,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func keepMenuPanelAliveDuringTransition(duration: TimeInterval) {
         guard let panel = menuPanel, panel.isVisible else { return }
-        suppressAutoCloseUntil = Date().addingTimeInterval(duration)
+        suppressAutoCloseUntil = max(suppressAutoCloseUntil, Date().addingTimeInterval(duration))
 
-        // Re-anchor and bring back our panel once macOS finishes the brief HDR / mode-switch black screen
-        for delay in [0.45, 1.0, 1.7] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, let panel = self.menuPanel, panel.isVisible else { return }
-                self.reanchorMenuPanel()
-                NSRunningApplication.current.activate(options: [])
-                panel.makeKeyAndOrderFront(nil)
-                self.statusItem?.button?.highlight(true)
-            }
+        // Re-anchor ONCE after display mode / HDR transition settles so the panel stays rock-solid without bouncing.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+            guard let self, let panel = self.menuPanel, panel.isVisible else { return }
+            self.reanchorMenuPanel()
+            NSRunningApplication.current.activate(options: [])
+            panel.makeKeyAndOrderFront(nil)
+            self.statusItem?.button?.highlight(true)
         }
     }
 
@@ -308,8 +396,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
               let hosting = panelHostingController,
               let buttonWindow = statusItem?.button?.window else { return }
 
-        let targetSize = hosting.sizeThatFits(in: CGSize(width: 308, height: 640))
-        let panelWidth: CGFloat = 308
+        let panelWidth: CGFloat = 316
+        let targetSize = hosting.sizeThatFits(in: CGSize(width: panelWidth, height: 640))
         let panelHeight = max(200, min(ceil(targetSize.height), 600))
         hosting.preferredContentSize = NSSize(width: panelWidth, height: panelHeight)
 
@@ -320,18 +408,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let topY = min(buttonFrame.minY, screenFrame.maxY) - 6
         let originY = max(screenFrame.minY + 8, topY - panelHeight)
 
-        let nextFrame = NSRect(x: clampedX, y: originY, width: panelWidth, height: panelHeight)
+        // Keep horizontal X strictly pinned while already visible so switching monitors NEVER jitters left/right!
+        let pinnedX = panel.isVisible ? panel.frame.origin.x : clampedX
+        let nextFrame = NSRect(x: pinnedX, y: originY, width: panelWidth, height: panelHeight)
         if abs(nextFrame.height - panel.frame.height) > 2 || abs(nextFrame.origin.x - panel.frame.origin.x) > 2 || abs(nextFrame.origin.y - panel.frame.origin.y) > 2 {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.18
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                panel.animator().setFrame(nextFrame, display: true)
-            }
+            // Keep top edge strictly pinned and update frame synchronously without conflicting window animations
+            // (eliminates panel bouncing/jiggling on expand/collapse or mode switch).
+            panel.setFrame(nextFrame, display: true, animate: false)
         }
     }
 
     private func resizeMenuPanelIfVisible() {
         guard let panel = menuPanel, panel.isVisible else { return }
+        suppressAutoCloseUntil = max(suppressAutoCloseUntil, Date().addingTimeInterval(0.30))
         DispatchQueue.main.async {
             self.reanchorMenuPanel()
         }
@@ -390,10 +479,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in
-                guard let self, !self.isTrackingPopupMenu else { return }
-                if !self.isClickInsideStatusButton() {
-                    self.closeMenuPanel(recordAutoClose: true)
-                }
+                guard let self, let panel = self.menuPanel, panel.isVisible, !self.isTrackingPopupMenu else { return }
+                if Date() < self.suppressAutoCloseUntil { return }
+                let mouseLoc = NSEvent.mouseLocation
+                // Never close if the click landed inside our panel or status button (can fire via global monitor
+                // right after an NSMenu or mode switch briefly deactivated our .accessory app!).
+                if panel.frame.contains(mouseLoc) || self.isClickInsideStatusButton() { return }
+                self.closeMenuPanel(recordAutoClose: true)
             }
         }
 
@@ -404,7 +496,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return nil
             }
             if event.type == .leftMouseDown || event.type == .rightMouseDown {
-                if self.isTrackingPopupMenu { return event }
+                if self.isTrackingPopupMenu || Date() < self.suppressAutoCloseUntil { return event }
                 let mouseLoc = NSEvent.mouseLocation
                 let insidePanel = panel.frame.contains(mouseLoc)
                 let insideButton = self.isClickInsideStatusButton()
@@ -466,10 +558,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         let hosting = NSHostingController(rootView: rootView)
         let window = NSWindow(contentViewController: hosting)
-        window.title = "NanoDisplay (ND) 配置"
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-        window.setContentSize(NSSize(width: 900, height: 640))
-        window.minSize = NSSize(width: 840, height: 580)
+        window.title = L("app.settings_window_title")
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let adaptiveWidth = min(840, max(780, (visibleFrame.width * 0.85).rounded()))
+        let adaptiveHeight = min(620, max(540, (visibleFrame.height * 0.82).rounded()))
+        window.setContentSize(NSSize(width: adaptiveWidth, height: adaptiveHeight))
+        window.minSize = NSSize(width: 780, height: 540)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()

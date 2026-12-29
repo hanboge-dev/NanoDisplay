@@ -31,27 +31,69 @@ public struct DisplayModeItem: Identifiable, Hashable {
         if roundedRefreshRate > 0 {
             return isVRR ? "VRR \(roundedRefreshRate) Hz" : "\(roundedRefreshRate) Hz"
         }
-        return "默认"
+        return L("display.refresh.default")
     }
 
     public var aspectRatioText: String {
-        guard height > 0 else { return "" }
+        guard width > 0, height > 0 else { return "" }
+        let ratio = Double(width) / Double(height)
+        let standardRatios: [(String, Double, Double)] = [
+            ("32:9", 32.0 / 9.0, 0.04),
+            ("21:9", 21.0 / 9.0, 0.06),
+            ("16:9", 16.0 / 9.0, 0.02),
+            ("16:10", 16.0 / 10.0, 0.02),
+            ("3:2", 3.0 / 2.0, 0.02),
+            ("4:3", 4.0 / 3.0, 0.02),
+            ("5:4", 5.0 / 4.0, 0.02),
+            ("1:1", 1.0, 0.02)
+        ]
+        for (label, target, tol) in standardRatios {
+            if abs(ratio - target) <= tol {
+                return label
+            }
+        }
         let g = gcd(width, height)
         let rw = width / g
         let rh = height / g
-        if rw == 16 && rh == 9 { return "16:9" }
-        if rw == 16 && rh == 10 { return "16:10" }
-        if rw == 21 && rh == 9 { return "21:9" }
-        if rw == 32 && rh == 9 { return "32:9" }
-        let ratio = Double(width) / Double(height)
-        if abs(ratio - 16.0 / 9.0) < 0.02 { return "16:9" }
-        if abs(ratio - 16.0 / 10.0) < 0.02 { return "16:10" }
-        if abs(ratio - 21.0 / 9.0) < 0.05 { return "21:9" }
-        return "\(rw):\(rh)"
+        if rw <= 32 && rh <= 32 {
+            return "\(rw):\(rh)"
+        }
+        return String(format: "%.2f:1", ratio)
     }
 
     public var resolutionKey: String {
         "\(width)x\(height)_\(isHiDPI ? "hidpi" : "lodpi")"
+    }
+
+    /// Flexible fuzzy search matching width, height, WxH pairs (with any separator like x / × / * / space),
+    /// refresh rate, aspect ratio (e.g. "16:9", "4:3", "1:1"), or scaling mode ("hidpi" / "lodpi").
+    /// Example: "2048" matches any mode whose width OR height contains "2048"; "2048 1152" matches both.
+    public func matchesSearchQuery(_ rawQuery: String) -> Bool {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return true }
+
+        let normalized = trimmed
+            .replacingOccurrences(of: "：", with: ":")
+            .replacingOccurrences(of: "×", with: " ")
+            .replacingOccurrences(of: "x", with: " ")
+            .replacingOccurrences(of: "*", with: " ")
+            .replacingOccurrences(of: ",", with: " ")
+        let tokens = normalized.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty else { return true }
+
+        let wStr = "\(width)"
+        let hStr = "\(height)"
+        let hzStr = "\(roundedRefreshRate)"
+        let scaleStr = isHiDPI ? "hidpi" : "lodpi"
+        let ratioStr = aspectRatioText.lowercased()
+
+        return tokens.allSatisfy { token in
+            wStr.contains(token)
+                || hStr.contains(token)
+                || hzStr.contains(token)
+                || scaleStr.contains(token)
+                || ratioStr.contains(token)
+        }
     }
 
     public static func == (lhs: DisplayModeItem, rhs: DisplayModeItem) -> Bool {
@@ -82,11 +124,45 @@ public struct DisplayInfo: Identifiable, Equatable {
     public let serialNumber: UInt32
     public let isBuiltin: Bool
     public let isMain: Bool
+    public let isMirrored: Bool
+    public let mirrorMasterID: CGDirectDisplayID?
     public let physicalSizeMM: CGSize
     public let currentMode: DisplayModeItem?
     public let nativePixelWidth: Int
     public let nativePixelHeight: Int
     public let availableModes: [DisplayModeItem]
+
+    public init(
+        id: CGDirectDisplayID,
+        name: String,
+        vendorID: UInt32,
+        productID: UInt32,
+        serialNumber: UInt32,
+        isBuiltin: Bool,
+        isMain: Bool,
+        isMirrored: Bool = false,
+        mirrorMasterID: CGDirectDisplayID? = nil,
+        physicalSizeMM: CGSize,
+        currentMode: DisplayModeItem?,
+        nativePixelWidth: Int,
+        nativePixelHeight: Int,
+        availableModes: [DisplayModeItem]
+    ) {
+        self.id = id
+        self.name = name
+        self.vendorID = vendorID
+        self.productID = productID
+        self.serialNumber = serialNumber
+        self.isBuiltin = isBuiltin
+        self.isMain = isMain
+        self.isMirrored = isMirrored
+        self.mirrorMasterID = mirrorMasterID
+        self.physicalSizeMM = physicalSizeMM
+        self.currentMode = currentMode
+        self.nativePixelWidth = nativePixelWidth
+        self.nativePixelHeight = nativePixelHeight
+        self.availableModes = availableModes
+    }
 
     public var vendorHex: String {
         String(format: "%x", vendorID)
@@ -115,6 +191,37 @@ public struct DisplayInfo: Identifiable, Equatable {
         let hidpiTag = mode.isHiDPI ? "HiDPI" : "LoDPI"
         return "\(mode.resolutionLabel) · \(hidpiTag) · \(mode.refreshLabel)"
     }
+
+    /// True for VM / virtual / dummy / wireless-mirror displays that have no physical backlight or DDC/CI channel.
+    public var isLikelyVirtualDisplay: Bool {
+        let lower = name.lowercased()
+        return lower.contains("virtual")
+            || lower.contains("dummy")
+            || lower.contains("sidecar")
+            || lower.contains("airplay")
+    }
+
+    /// Concise single-line reason shown when hardware brightness control is unavailable.
+    public var brightnessUnavailableShortReason: String {
+        if isLikelyVirtualDisplay {
+            return L("display.reason.virtual_short")
+        }
+        if isBuiltin {
+            return L("display.reason.builtin_short")
+        }
+        return L("display.reason.ddc_short")
+    }
+
+    /// Detailed actionable explanation shown in Settings when hardware brightness control is unavailable.
+    public var brightnessUnavailableDetailReason: String {
+        if isLikelyVirtualDisplay {
+            return L("display.reason.virtual_detail")
+        }
+        if isBuiltin {
+            return L("display.reason.builtin_detail")
+        }
+        return L("display.reason.ddc_detail")
+    }
 }
 
 public struct DDCInputSource: Identifiable, Hashable, Codable {
@@ -134,6 +241,7 @@ public struct DDCInputSource: Identifiable, Hashable, Codable {
     public static func defaultName(for code: UInt16) -> String {
         switch code {
         case 1: return "VGA 1"
+        case 2: return "VGA 2"
         case 3: return "DVI 1"
         case 4: return "DVI 2"
         case 15: return "DisplayPort 1"
@@ -141,6 +249,8 @@ public struct DDCInputSource: Identifiable, Hashable, Codable {
         case 17: return "HDMI 1"
         case 18: return "HDMI 2"
         case 19: return "HDMI 3"
+        case 20: return "HDMI 4"
+        case 26: return "Thunderbolt"
         case 27: return "USB-C"
         default: return "输入源 #\(code)"
         }
@@ -182,7 +292,20 @@ public struct DisplayDDCState: Equatable {
     public var muteSupported: Bool = false
     public var currentInputSource: UInt16? = nil
     public var inputSourceSupported: Bool = false
+    /// Real physical input sources reported by the monitor via DDC/CI MCCS 0xF3 Capabilities (`60(...)`).
+    /// Empty when not yet probed or when a legacy monitor does not respond to 0xF3.
+    public var detectedInputSources: [DDCInputSource] = []
     public var lastUpdated: Date? = nil
+
+    /// Returns hardware-reported input sources when available (always keeping `currentInputSource` visible),
+    /// or falls back gracefully to `fallback` for legacy displays without 0xF3 capabilities support.
+    public func effectiveInputSources(fallback: [DDCInputSource]) -> [DDCInputSource] {
+        var sources = detectedInputSources.isEmpty ? fallback : detectedInputSources
+        if let cur = currentInputSource, !sources.contains(where: { $0.code == cur }) {
+            sources.append(DDCInputSource(code: cur, name: DDCInputSource.defaultName(for: cur)))
+        }
+        return sources
+    }
 }
 
 public struct CustomHiDPIEntry: Identifiable, Hashable, Codable {

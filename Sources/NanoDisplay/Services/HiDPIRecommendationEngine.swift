@@ -6,7 +6,43 @@ public enum HiDPIRecommendationTag: String, Hashable {
     case pixelPerfect = "点对点最锐利"
     case comfortable = "舒适大字"
     case spacious = "宽敞视野"
+    case moreSpace = "更多空间"
     case nativeSpace = "原生空间"
+
+    public var localizedTitle: String {
+        switch self {
+        case .optimal: return L("tag.optimal")
+        case .pixelPerfect: return L("tag.pixel_perfect")
+        case .comfortable: return L("tag.comfortable")
+        case .spacious: return L("tag.spacious")
+        case .moreSpace: return L("tag.more_space")
+        case .nativeSpace: return L("tag.native_space")
+        }
+    }
+
+    public var localizedShortTitle: String {
+        switch self {
+        case .optimal: return L("tag.short.optimal")
+        case .pixelPerfect: return L("tag.short.pixel_perfect")
+        case .comfortable: return L("tag.short.comfortable")
+        case .spacious: return L("tag.short.spacious")
+        case .moreSpace: return L("tag.short.more_space")
+        case .nativeSpace: return L("tag.short.native_space")
+        }
+    }
+}
+
+public struct StandardScalePreset: Identifiable, Hashable {
+    public let width: Int
+    public let height: Int
+    public let scaleLabel: String
+    public let percentOfNative: Int
+
+    public var id: String { "\(width)x\(height)" }
+    public var resolutionLabel: String { "\(width) × \(height)" }
+    public var entry: CustomHiDPIEntry {
+        CustomHiDPIEntry(width: width, height: height, isHiDPI: true)
+    }
 }
 
 public struct HiDPIRecommendation: Identifiable, Hashable {
@@ -34,14 +70,16 @@ public enum HiDPIRecommendationEngine {
         recommend(
             nativeWidth: display.nativePixelWidth,
             nativeHeight: display.nativePixelHeight,
-            physicalSizeMM: display.physicalSizeMM
+            physicalSizeMM: display.physicalSizeMM,
+            isBuiltin: display.isBuiltin
         )
     }
 
     public static func recommend(
         nativeWidth: Int,
         nativeHeight: Int,
-        physicalSizeMM: CGSize = .zero
+        physicalSizeMM: CGSize = .zero,
+        isBuiltin: Bool = false
     ) -> [HiDPIRecommendation] {
         guard nativeWidth >= 1280, nativeHeight >= 720 else { return [] }
 
@@ -49,6 +87,7 @@ public enum HiDPIRecommendationEngine {
         let diagInches: Double? = (physicalSizeMM.width > 50 && physicalSizeMM.height > 50)
             ? hypot(physicalSizeMM.width, physicalSizeMM.height) / 25.4
             : nil
+        let nativePPI: Double? = diagInches.flatMap { $0 > 5 ? hypot(Double(nativeWidth), Double(nativeHeight)) / $0 : nil }
 
         func ppi(forWidth w: Int, height h: Int) -> Int? {
             guard let diag = diagInches, diag > 5 else { return nil }
@@ -80,8 +119,8 @@ public enum HiDPIRecommendationEngine {
             ))
         }
 
-        // Case 1: 5K+ displays (>= 5000px wide, e.g., 5120x2880)
-        if nativeWidth >= 5000 {
+        // Case 1: 5K+ displays (>= 5000px wide AND >= 2160px tall, e.g., 5120x2880, 6016x3384 — excludes 32:9 5120x1440!)
+        if nativeWidth >= 5000 && nativeHeight >= 2160 {
             let halfW = nativeWidth / 2
             let halfH = nativeHeight / 2
             add(halfW, halfH, tag: .optimal, reason: "原生 2:1 整数点对点 Retina · 最清晰", priority: 1)
@@ -90,8 +129,8 @@ public enum HiDPIRecommendationEngine {
             let (cW, cH) = aligned(Double(nativeWidth) * 0.4375)
             add(cW, cH, tag: .comfortable, reason: "字体更大更护眼", priority: 3)
         }
-        // Case 2: 4K UHD / 4K+ displays (3600..4999px wide, e.g., 3840x2160)
-        else if nativeWidth >= 3600 {
+        // Case 2: 4K UHD / 4K+ displays (3600..4999px wide AND >= 1800px tall — excludes 3840x1600 / 3840x1080 ultrawides!)
+        else if nativeWidth >= 3600 && nativeHeight >= 1800 {
             let isLarge4K = (diagInches ?? 27.0) >= 30.0
             let (qhdW, qhdH) = (nativeWidth == 3840 && nativeHeight == 2160)
                 ? (2560, 1440)
@@ -124,7 +163,27 @@ public enum HiDPIRecommendationEngine {
             add(comfW, comfH, tag: .comfortable, reason: "舒适阅读字号 (75%) · 更省眼", priority: 2)
             add(nativeWidth, nativeHeight, tag: .nativeSpace, reason: "100% 原生工作空间 · 2× Retina 渲染", priority: 3)
         }
-        // Case 4: 2K / QHD / QHD+ (2400..3599px wide, e.g., 2560x1440, 2560x1600)
+        // Case 4a: High-PPI Retina 2.5K–3.5K displays (MacBook 13"–16", portable 2.5K/2.8K, Retina virtual displays)
+        // Native 2:1 integer Retina (halfW x halfH) is the true baseline so UI never becomes microscopic.
+        else if nativeWidth >= 2400 && (isBuiltin || (nativePPI ?? 0) >= 140.0) {
+            let halfW = (nativeWidth / 2 / 2) * 2
+            let halfH = (nativeHeight / 2 / 2) * 2
+            let is2880x1800 = (nativeWidth == 2880 && nativeHeight == 1800)
+            let is2560x1600 = (nativeWidth == 2560 && nativeHeight == 1600)
+
+            let (comfW, comfH) = is2880x1800 ? (1280, 800)
+                : (is2560x1600 ? (1152, 720) : aligned(Double(nativeWidth) * 0.444))
+            let (spaciousW, spaciousH) = is2880x1800 ? (1680, 1050)
+                : (is2560x1600 ? (1440, 900) : aligned(Double(nativeWidth) * 0.583))
+            let (moreW, moreH) = is2880x1800 ? (1920, 1200)
+                : (is2560x1600 ? (1680, 1050) : aligned(Double(nativeWidth) * 0.667))
+
+            add(halfW, halfH, tag: .optimal, reason: "原生 2:1 整数点对点 Retina · 字号清晰舒适", priority: 1)
+            add(comfW, comfH, tag: .comfortable, reason: "字体更大更清晰 · 长时间看更省眼", priority: 2)
+            add(spaciousW, spaciousH, tag: .spacious, reason: "更宽敞视野 · 兼顾锐利度与空间", priority: 3)
+            add(moreW, moreH, tag: .moreSpace, reason: "更多内容空间 · 适合多窗口办公", priority: 4)
+        }
+        // Case 4b: Desktop 2K / QHD / QHD+ (2400..3599px wide, ~90–125 PPI, e.g., 27" 2560x1440)
         else if nativeWidth >= 2400 {
             let is16by9 = nativeWidth == 2560 && nativeHeight == 1440
             let is16by10 = nativeWidth == 2560 && nativeHeight == 1600
@@ -166,10 +225,13 @@ public enum HiDPIRecommendationEngine {
         var candidates = display.availableModes.filter {
             $0.isHiDPI && $0.width == rec.width && $0.height == rec.height
         }
-        // Apple Silicon WindowServer often caps HiDPI width slightly below exact native width (e.g., 2544x1431 on 2560x1440)
+        // Apple Silicon WindowServer often caps native-width HiDPI slightly below exact panel width
+        // (e.g., 2544x1431 on 2560x1440, or 2800x1750 on 2880x1800). Match up to 5% below native width
+        // (strictly above the 90% spacious tier so tiers never collide).
         if candidates.isEmpty && rec.tag == .nativeSpace {
+            let maxGap = max(32, Int((Double(rec.width) * 0.05).rounded()))
             let nearNative = display.availableModes.filter {
-                $0.isHiDPI && $0.width <= rec.width && (rec.width - $0.width) <= 32
+                $0.isHiDPI && $0.width <= rec.width && (rec.width - $0.width) <= maxGap
             }
             if let maxNearW = nearNative.map(\.width).max() {
                 candidates = nearNative.filter { $0.width == maxNearW }
@@ -191,18 +253,105 @@ public enum HiDPIRecommendationEngine {
         return pool.max(by: { $0.refreshRate < $1.refreshRate })
     }
 
-    /// Looks up whether a `DisplayModeItem` is one of the recommended HiDPI options for the display.
+    /// Looks up whether a `DisplayModeItem` is the exact recommended HiDPI option for `display`.
+    /// Matches ONLY the single best-matching resolution per recommendation so near-native tags
+    /// (e.g., `最大视野` / `原生空间`) are never duplicated onto multiple neighboring widths.
+    public static func matchingRecommendation(
+        for mode: DisplayModeItem,
+        in display: DisplayInfo,
+        recommendations: [HiDPIRecommendation]
+    ) -> HiDPIRecommendation? {
+        guard mode.isHiDPI else { return nil }
+        for rec in recommendations {
+            if let best = bestMatchingMode(for: rec, in: display),
+               best.width == mode.width && best.height == mode.height {
+                return rec
+            }
+        }
+        return nil
+    }
+
+    /// Generates an ordered, aspect-matched ladder of macOS-legal standard HiDPI resolutions
+    /// from large-text (~40% native width) up to full native width (100%), so users can pick any
+    /// lower/larger or higher/smaller visual scale with a slider instead of guessing raw pixel numbers.
+    public static func standardScalingPresets(for display: DisplayInfo) -> [StandardScalePreset] {
+        standardScalingPresets(
+            nativeWidth: display.nativePixelWidth,
+            nativeHeight: display.nativePixelHeight
+        )
+    }
+
+    public static func standardScalingPresets(nativeWidth: Int, nativeHeight: Int) -> [StandardScalePreset] {
+        guard nativeWidth >= 1280, nativeHeight >= 720 else { return [] }
+        let aspect = Double(nativeWidth) / Double(nativeHeight)
+        let minW = max(960, Int((Double(nativeWidth) * 0.38).rounded()))
+
+        // Well-known clean standard widths matching macOS display presets
+        let standardWidths: [Int]
+        if abs(aspect - (16.0 / 9.0)) < 0.04 {
+            standardWidths = [1024, 1152, 1280, 1440, 1600, 1792, 1920, 2048, 2304, 2560, 2880, 3008, 3200, 3840]
+        } else if abs(aspect - (16.0 / 10.0)) < 0.04 {
+            standardWidths = [1024, 1152, 1280, 1440, 1680, 1920, 2048, 2304, 2560, 2880]
+        } else {
+            let ratios: [Double] = [0.40, 0.45, 0.50, 0.5625, 0.625, 0.70, 0.75, 0.80, 0.90, 1.00]
+            standardWidths = ratios.map { Int((Double(nativeWidth) * $0 / 16.0).rounded()) * 16 }
+        }
+
+        var candidateWidths = standardWidths.filter { $0 >= minW && $0 <= nativeWidth }
+        let halfW = (nativeWidth / 2 / 2) * 2
+        if halfW >= 960 && !candidateWidths.contains(halfW) {
+            candidateWidths.append(halfW)
+        }
+        if !candidateWidths.contains(nativeWidth) {
+            candidateWidths.append(nativeWidth)
+        }
+        candidateWidths = Array(Set(candidateWidths)).sorted()
+
+        var seen = Set<String>()
+        var presets: [StandardScalePreset] = []
+        for w in candidateWidths {
+            let h = (w == nativeWidth)
+                ? nativeHeight
+                : max(540, Int((Double(w) / aspect / 2.0).rounded()) * 2)
+            let key = "\(w)x\(h)"
+            guard !seen.contains(key) else { continue }
+            seen.insert(key)
+
+            let pct = Int((Double(w) / Double(nativeWidth) * 100.0).rounded())
+            let isExactHalf = abs(w * 2 - nativeWidth) <= 4 && abs(h * 2 - nativeHeight) <= 4
+            let label: String
+            if isExactHalf {
+                label = "2× 点对点 · 清晰大字"
+            } else if w == nativeWidth {
+                label = "原生空间（文字最小）"
+            } else if pct <= 48 {
+                label = "超大字"
+            } else if pct <= 58 {
+                label = "大字"
+            } else if pct <= 68 {
+                label = "偏大字"
+            } else if pct <= 82 {
+                label = "适中清晰"
+            } else {
+                label = "宽敞视野"
+            }
+
+            presets.append(StandardScalePreset(
+                width: w,
+                height: h,
+                scaleLabel: label,
+                percentOfNative: pct
+            ))
+        }
+        return presets
+    }
+
+    /// Backwards-compatible overload when no `DisplayInfo` is available.
     public static func matchingRecommendation(
         for mode: DisplayModeItem,
         in recommendations: [HiDPIRecommendation]
     ) -> HiDPIRecommendation? {
         guard mode.isHiDPI else { return nil }
-        if let exact = recommendations.first(where: { $0.width == mode.width && $0.height == mode.height }) {
-            return exact
-        }
-        // Match near-native Apple Silicon capped HiDPI (e.g. 2544x1431 for 2560x1440 nativeSpace)
-        return recommendations.first(where: {
-            $0.tag == .nativeSpace && mode.width <= $0.width && ($0.width - mode.width) <= 32
-        })
+        return recommendations.first(where: { $0.width == mode.width && $0.height == mode.height })
     }
 }

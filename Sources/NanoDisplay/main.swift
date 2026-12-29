@@ -1,5 +1,17 @@
 import Foundation
 import AppKit
+import CoreGraphics
+
+// Fast, zero-AppKit, strictly read-only (`preflight=yes`) EventTap permission probe used by
+// MediaKeyController across macOS 14, 15, 26, and 27.
+// IMPORTANT: Use `CGPreflightPostEventAccess()` instead of `AXIsProcessTrusted()` because on macOS 14 Sonoma,
+// `AXIsProcessTrusted()` internally triggers `universalAccessAuthWarn`, which re-inserts a disabled (OFF)
+// NanoDisplay row back into System Settings right after the user clicks '-' delete!
+// `CGPreflightPostEventAccess()` in a fresh PID has zero stale cache AND never touches `universalAccessAuthWarn`.
+if CommandLine.arguments.contains("--check-ax") {
+    let trusted = CGPreflightPostEventAccess()
+    exit(trusted ? 0 : 1)
+}
 
 private func runLiveProbe() {
     print("=== NanoDisplay (ND) Live Hardware Probe ===")

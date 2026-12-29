@@ -5,13 +5,16 @@ struct MenuBarPopoverView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var settings: AppSettings
     @ObservedObject private var mediaKeys = MediaKeyController.shared
+    @ObservedObject private var updater = UpdateManager.shared
+    @ObservedObject private var l10n = LocalizationManager.shared
     let onOpenSettings: () -> Void
 
-    @State private var showAllQuickResolutions: Bool = false
-    @State private var isEditingQuickResolutions: Bool = false
+    @State private var isManagingResolutions: Bool = false
+    @State private var resolutionSearchText: String = ""
     @State private var quickEditHintText: String? = nil
     @State private var quickLimitHintTask: DispatchWorkItem? = nil
     @State private var hoveredModeID: String? = nil
+    @State private var isLinkHovered: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -22,8 +25,9 @@ struct MenuBarPopoverView: View {
 
             headerSection
 
-            if appState.displays.count > 1 {
-                multiDisplaySwitcher
+            if appState.displays.count > 1 && appState.isMirrorModeActive && !(settings.syncAllDisplays && settings.syncBrightness),
+               let display = appState.selectedDisplay {
+                mirrorPrimaryControlBar(for: display)
             }
 
             if appState.pendingRevertDisplayID != nil {
@@ -33,9 +37,13 @@ struct MenuBarPopoverView: View {
             if let display = appState.selectedDisplay {
                 slidersCard(for: display)
                 quickActionsRow(for: display)
-                resolutionCard(for: display)
+                if appState.isDisplayInSyncGroup(display) && settings.syncResolution && !appState.isMirrorModeActive {
+                    sharedResolutionCard()
+                } else {
+                    resolutionCard(for: display)
+                }
             } else {
-                Text("未检测到显示器")
+                Text(l10n.localized("sidebar.no_display"))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -45,7 +53,7 @@ struct MenuBarPopoverView: View {
             footerSection
         }
         .padding(11)
-        .frame(width: 308)
+        .frame(width: 316)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -65,18 +73,20 @@ struct MenuBarPopoverView: View {
 
     private var permissionOnboardingBanner: some View {
         HStack(spacing: 8) {
-            Image(systemName: "keyboard.badge.ellipsis")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
                 .frame(width: 26, height: 26)
-                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .help("按住拖动此图标到系统设置列表即可添加")
+                .onDrag {
+                    NSItemProvider(object: Bundle.main.bundleURL as NSURL)
+                }
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text("开启键盘控制")
-                    .font(.system(size: 11.5, weight: .semibold))
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(updater.needsPostUpgradeAccessibilityReauth ? l10n.localized("pop.perm_reauth_title") : l10n.localized("pop.perm_title"))
+                    .font(.system(size: 12, weight: .semibold))
                     .fixedSize(horizontal: true, vertical: false)
-                Text("用键盘直接调音量与亮度")
-                    .font(.system(size: 10))
+                Text(updater.needsPostUpgradeAccessibilityReauth ? l10n.localized("pop.perm_reauth_sub") : l10n.localized("pop.perm_sub"))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: true, vertical: false)
             }
@@ -84,16 +94,27 @@ struct MenuBarPopoverView: View {
             Spacer(minLength: 4)
 
             Button {
-                mediaKeys.openAccessibilitySettings()
+                if updater.needsPostUpgradeAccessibilityReauth {
+                    mediaKeys.resetStalePermissionAndOpenSettings()
+                } else {
+                    mediaKeys.openAccessibilitySettings()
+                }
             } label: {
-                Text("去开启")
+                Text(updater.needsPostUpgradeAccessibilityReauth ? l10n.localized("pop.perm_reauth_btn") : l10n.localized("pop.perm_open_btn"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white)
                     .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        updater.needsPostUpgradeAccessibilityReauth ? Color.orange : Color.accentColor,
+                        in: Capsule()
+                    )
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
+            .buttonStyle(.plain)
         }
         .padding(8)
-        .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background((updater.needsPostUpgradeAccessibilityReauth ? Color.orange : Color.accentColor).opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     // MARK: - Header (Display Name + Multi-Display Link Switch when 2+ Displays + Refresh)
@@ -165,45 +186,143 @@ struct MenuBarPopoverView: View {
             }
             .frame(width: 26, height: 26)
 
-            VStack(alignment: .leading, spacing: 0.5) {
-                Text(appState.selectedDisplay.map { settings.displayTitle(for: $0) } ?? "NanoDisplay")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                if appState.displays.count > 1, let selected = appState.selectedDisplay {
+                    let primaryMirrorID = appState.effectiveMirrorKeyboardPrimaryDisplay?.id
+                    let showMirrorKeyTag = appState.isMirrorModeActive && !(settings.syncAllDisplays && settings.syncBrightness)
+                    let anySyncActive = appState.activeSyncDisplays.count >= 2
+                    let displayOptions: [NativeMenuOption] = appState.displays.map { d in
+                        var tags: [String] = []
+                        if d.isMain { tags.append(l10n.localized("sidebar.main_badge")) }
+                        if d.isMirrored { tags.append(l10n.localized("sidebar.mirror_badge")) }
+                        if anySyncActive {
+                            tags.append(l10n.localized(appState.isDisplayInSyncGroup(d) ? "pop.dropdown_synced_tag" : "pop.dropdown_independent_tag"))
+                        }
+                        if showMirrorKeyTag && d.id == primaryMirrorID {
+                            tags.append(l10n.localized("pop.mirror_key_tag"))
+                        }
+                        let modeSuffix = d.currentMode.map { " · \($0.resolutionLabel)" } ?? ""
+                        let tagSuffix = tags.isEmpty ? "" : " (\(tags.joined(separator: " · ")))"
+                        return NativeMenuOption(
+                            id: "\(d.id)",
+                            title: "\(settings.displayTitle(for: d))\(modeSuffix)\(tagSuffix)",
+                            isSelected: d.id == selected.id
+                        )
+                    }
+
+                    NativeCapsuleMenu(
+                        value: settings.displayTitle(for: selected),
+                        chevronName: "chevron.down",
+                        height: 24,
+                        isCapsule: true,
+                        isHighlighted: false,
+                        fontSize: 12,
+                        fontWeight: .semibold,
+                        maxWidth: 146,
+                        options: displayOptions
+                    ) { chosenID in
+                        if let raw = UInt32(chosenID) {
+                            appState.selectedDisplayID = CGDirectDisplayID(raw)
+                            isManagingResolutions = false
+                            resolutionSearchText = ""
+                            quickEditHintText = nil
+                            appState.onLayoutAffectingStateChanged?()
+                        }
+                    }
+                } else {
+                    Text(appState.selectedDisplay.map { settings.displayTitle(for: $0) } ?? "NanoDisplay")
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                }
 
                 if let display = appState.selectedDisplay, let mode = display.currentMode {
                     Text("\(mode.resolutionLabel) · \(mode.refreshLabel)")
-                        .font(.system(size: 10.5).monospacedDigit())
+                        .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
+            .layoutPriority(1)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
 
             // Only show multi-display Link toggle when 2 or more displays are connected
-            if appState.displays.count > 1 {
+            if appState.displays.count > 1, let selected = appState.selectedDisplay {
+                let isMirror = appState.isMirrorModeActive
+                let selectedInSync = appState.isDisplayInSyncGroup(selected)
+                let otherSyncActive = !selectedInSync && appState.activeSyncDisplays.count >= 2
+                let iconName: String = selectedInSync
+                    ? "link"
+                    : (otherSyncActive ? "display" : (isMirror ? "keyboard" : "cursorarrow.motionlines"))
+                let labelText: String = {
+                    if selectedInSync {
+                        return l10n.localized(isMirror ? "pop.link_mirror" : "pop.link_on")
+                    }
+                    if otherSyncActive {
+                        return l10n.localized("pop.link_independent")
+                    }
+                    return l10n.localized(isMirror ? "pop.link_mirror_split" : "pop.link_cursor")
+                }()
+                let helpText: String = {
+                    if selectedInSync {
+                        return l10n.localized(isMirror ? "pop.link_mirror_help" : "pop.link_on_help")
+                    }
+                    if otherSyncActive {
+                        return l10n.localized("pop.link_independent_help")
+                    }
+                    return l10n.localized(isMirror ? "pop.link_mirror_split_help" : "pop.link_cursor_help")
+                }()
+                let isLinked = selectedInSync
+
                 Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
-                        settings.syncAllDisplays.toggle()
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                        if selectedInSync {
+                            // Unlinks this display; if only 2 were synced, automatically cancels sync for all
+                            appState.setDisplayInSyncGroup(selected, included: false)
+                        } else if otherSyncActive {
+                            appState.setDisplayInSyncGroup(selected, included: true)
+                        } else {
+                            appState.setSyncAllDisplaysEnabled(true)
+                        }
                     }
                 } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "link")
+                    HStack(spacing: 4) {
+                        Image(systemName: iconName)
                             .font(.system(size: 10.5, weight: .semibold))
-                        Text("联动")
-                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(labelText)
+                            .font(.system(size: 11, weight: .semibold))
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 9.5)
                     .frame(height: 24)
                     .background(
-                        settings.syncAllDisplays ? Color.accentColor : Color.primary.opacity(0.06),
-                        in: Capsule()
+                        Capsule()
+                            .fill(
+                                isLinked
+                                    ? Color.accentColor.opacity(isLinkHovered ? 0.22 : (colorScheme == .dark ? 0.22 : 0.14))
+                                    : (isLinkHovered
+                                        ? (colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.08))
+                                        : (colorScheme == .dark ? Color.white.opacity(0.065) : Color.black.opacity(0.048)))
+                            )
                     )
-                    .foregroundStyle(settings.syncAllDisplays ? .white : .secondary)
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                isLinked
+                                    ? Color.accentColor.opacity(0.38)
+                                    : Color.primary.opacity(isLinkHovered ? 0.14 : 0.07),
+                                lineWidth: 0.75
+                            )
+                    )
+                    .foregroundStyle(isLinked ? Color.accentColor : Color.primary)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(settings.syncAllDisplays ? "多屏联动已开启：同时调节所有屏幕亮度与 HDR" : "开启多屏联动：同时调节所有连接屏幕")
+                .onHover { hovering in
+                    isLinkHovered = hovering
+                }
+                .help(helpText)
             }
 
             Button {
@@ -220,35 +339,48 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // MARK: - Multi-Display Segmented Switcher (shown automatically when 2+ displays connected)
+    /// Shown ONLY in Mirror Mode + Independent mode so the user can clearly see or switch
+    /// which 1 display is controlled by the keyboard while all remaining displays use the slider.
+    private func mirrorPrimaryControlBar(for display: DisplayInfo) -> some View {
+        let isPrimary = (appState.effectiveMirrorKeyboardPrimaryDisplay?.id == display.id)
+        return HStack(spacing: 6) {
+            Image(systemName: isPrimary ? "keyboard.fill" : "slider.horizontal.3")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(isPrimary ? Color.accentColor : .secondary)
 
-    private var multiDisplaySwitcher: some View {
-        HStack(spacing: 4) {
-            ForEach(appState.displays) { d in
-                let isSelected = (appState.selectedDisplay?.id == d.id)
+            Text(l10n.localized(isPrimary ? "pop.mirror_primary_active" : "pop.mirror_secondary_hint"))
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(isPrimary ? Color.primary : .secondary)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if !isPrimary {
                 Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                        appState.selectedDisplayID = d.id
-                        isEditingQuickResolutions = false
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        settings.mirrorKeyboardPrimaryKey = display.persistentKey
                     }
                 } label: {
-                    Text(settings.displayTitle(for: d))
-                        .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                        .padding(.horizontal, 6)
+                    Text(l10n.localized("pop.mirror_set_primary"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 8.5)
+                        .frame(height: 21)
                         .background(
-                            isSelected ? Color.accentColor.opacity(0.15) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            Color.accentColor.opacity(colorScheme == .dark ? 0.24 : 0.14),
+                            in: Capsule()
                         )
-                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                        .foregroundStyle(Color.accentColor)
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(3)
-        .background(cardBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5.5)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isPrimary ? Color.accentColor.opacity(colorScheme == .dark ? 0.14 : 0.08) : cardBackground)
+        )
     }
 
     // MARK: - Revert Banner
@@ -258,26 +390,35 @@ struct MenuBarPopoverView: View {
             Image(systemName: "clock.arrow.circlepath")
                 .font(.caption2)
                 .foregroundStyle(.orange)
-            Text("\(appState.revertCountdownSeconds)s 后恢复")
+            Text(l10n.localized("pop.revert_short_fmt", appState.revertCountdownSeconds))
                 .font(.caption2)
                 .fixedSize(horizontal: true, vertical: false)
             Spacer()
             Button {
                 appState.revertPendingModeSwitch()
             } label: {
-                Text("恢复")
+                Text(l10n.localized("pop.revert_btn"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.85))
                     .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(cardBackground, in: Capsule())
             }
-            .controlSize(.mini)
+            .buttonStyle(.plain)
 
             Button {
                 appState.confirmPendingModeSwitch()
             } label: {
-                Text("保留")
+                Text(l10n.localized("pop.keep_btn"))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
                     .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor, in: Capsule())
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
+            .buttonStyle(.plain)
         }
         .padding(7)
         .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -288,28 +429,57 @@ struct MenuBarPopoverView: View {
     @ViewBuilder
     private func slidersCard(for display: DisplayInfo) -> some View {
         let ddc = appState.ddcState(for: display.id)
+        let showBrightness = ddc.brightness.supported
+        let showVolume = settings.showVolumeInMenuBar && appState.smartAudioAvailable
+        let showContrast = settings.showContrastInMenuBar && !ddc.contrastLockedByHDR && ddc.contrast.supported
 
         VStack(spacing: 9) {
-            if ddc.brightness.supported {
+            if showBrightness {
                 let bTitle: String = {
-                    if settings.syncAllDisplays && appState.displays.count > 1 {
-                        return "亮度 · 全部屏幕联动"
+                    if appState.isDisplayInSyncGroup(display) && settings.syncBrightness {
+                        return l10n.localized(appState.isMirrorModeActive ? "pop.brightness_mirror_sync" : "pop.brightness_sync")
                     }
-                    return ddc.isHDRActive ? "亮度 · HDR" : "亮度"
+                    return ddc.isHDRActive ? l10n.localized("pop.brightness_hdr") : l10n.localized("pop.brightness")
                 }()
 
                 ControlCenterSlider(
-                    icon: "sun.max.fill",
+                    icon: ddc.brightness.current <= 0 ? "sun.min" : "sun.max.fill",
                     title: bTitle,
                     value: ddc.brightness.current,
                     range: 0...max(ddc.brightness.maximum, 100),
-                    barHeight: 24
+                    barHeight: 24,
+                    onIconTap: {
+                        appState.toggleBrightnessBlackout(for: display)
+                    }
                 ) { newVal in
                     appState.setBrightness(for: display, value: newVal)
                 }
+            } else if ddc.isLoading {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(l10n.localized("pop.detecting_brightness"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 2)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "sun.max")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary.opacity(0.8))
+                    Text(l10n.localized("pop.brightness_unavailable_fmt", display.brightnessUnavailableShortReason))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                }
+                .padding(.horizontal, 2)
+                .help(display.brightnessUnavailableDetailReason)
             }
 
-            if settings.showVolumeInMenuBar && appState.smartAudioAvailable {
+            if showVolume {
                 let minVol = settings.effectiveVolumeMin
                 let maxVol = settings.effectiveVolumeMax
                 let volFraction = Double(appState.smartVolume) / Double(max(maxVol, 1))
@@ -323,9 +493,11 @@ struct MenuBarPopoverView: View {
 
                 let volTitle: String = {
                     if settings.enableVolumeRangeLimit {
-                        return "音量 · 区间 \(minVol)–\(maxVol)%"
+                        return l10n.localized("pop.volume_range_fmt", minVol, maxVol)
                     }
-                    return appState.smartAudioDeviceName.isEmpty ? "音量" : "音量 · \(appState.smartAudioDeviceName)"
+                    return appState.smartAudioDeviceName.isEmpty
+                        ? l10n.localized("pop.volume")
+                        : l10n.localized("pop.volume_fmt", appState.smartAudioDeviceName)
                 }()
 
                 ControlCenterSlider(
@@ -346,10 +518,13 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            if settings.showContrastInMenuBar && !ddc.contrastLockedByHDR && ddc.contrast.supported {
+            if showContrast {
+                let cTitle = (appState.isDisplayInSyncGroup(display) && settings.syncContrast)
+                    ? l10n.localized("pop.contrast_sync")
+                    : l10n.localized("display.contrast")
                 ControlCenterSlider(
                     icon: "circle.lefthalf.filled",
-                    title: "对比度",
+                    title: cTitle,
                     value: ddc.contrast.current,
                     range: 0...max(ddc.contrast.maximum, 100),
                     barHeight: 24
@@ -369,8 +544,12 @@ struct MenuBarPopoverView: View {
         let ddc = appState.ddcState(for: display.id)
         let currentHz = display.currentMode?.roundedRefreshRate ?? 0
         let availableHz = refreshRatesForCurrentRes(display: display)
+        let hasQuickActions = ddc.supportsHDR
+            || currentHz > 0
+            || (settings.showInputSourceInMenuBar && ddc.inputSourceSupported)
 
-        HStack(spacing: 6) {
+        if hasQuickActions {
+            HStack(spacing: 6) {
             if ddc.supportsHDR {
                 Button {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
@@ -379,13 +558,13 @@ struct MenuBarPopoverView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: ddc.isHDRActive ? "sun.max.fill" : "sun.max")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text("HDR")
                             .font(.system(size: 11, weight: .semibold))
+                        Text("HDR")
+                            .font(.system(size: 11.5, weight: .semibold))
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     .padding(.horizontal, 10)
-                    .frame(height: 26)
+                    .frame(height: 27)
                     .background(
                         ddc.isHDRActive ? AnyShapeStyle(Color.orange) : AnyShapeStyle(cardBackground),
                         in: Capsule()
@@ -397,69 +576,52 @@ struct MenuBarPopoverView: View {
 
             Spacer(minLength: 6)
 
-            if availableHz.count > 1 {
-                Menu {
-                    ForEach(availableHz, id: \.self) { hz in
-                        Button {
-                            switchToRefreshRate(display: display, hz: hz)
-                        } label: {
-                            if hz == currentHz {
-                                Label("\(hz) Hz", systemImage: "checkmark")
-                            } else {
-                                Text("\(hz) Hz")
-                            }
-                        }
+            if currentHz > 0 {
+                let hzOptions = availableHz.isEmpty ? [currentHz] : availableHz
+                NativeCapsuleMenu(
+                    leadingIcon: "bolt.fill",
+                    value: "\(currentHz) Hz",
+                    chevronName: "chevron.down",
+                    height: 27,
+                    isCapsule: true,
+                    fontSize: 11.5,
+                    options: hzOptions.map { hz in
+                        NativeMenuOption(id: "\(hz)", title: "\(hz) Hz", isSelected: hz == currentHz)
                     }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.secondary)
-                        Text("\(currentHz) Hz")
-                            .font(.system(size: 11, weight: .medium).monospacedDigit())
-                            .fixedSize(horizontal: true, vertical: false)
+                ) { selectedID in
+                    if let hz = Int(selectedID), hz != currentHz {
+                        switchToRefreshRate(display: display, hz: hz)
                     }
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .background(cardBackground, in: Capsule())
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
             }
 
             if settings.showInputSourceInMenuBar && ddc.inputSourceSupported {
+                let inputSources = ddc.effectiveInputSources(fallback: settings.customInputSources)
                 let sourceName = ddc.currentInputSource.map { code in
-                    settings.customInputSources.first(where: { $0.code == code })?.name
+                    inputSources.first(where: { $0.code == code })?.name
                         ?? DDCInputSource.defaultName(for: code)
-                } ?? "信号源"
+                } ?? l10n.localized("pop.input_source_fallback")
 
-                Menu {
-                    ForEach(settings.customInputSources) { source in
-                        Button {
-                            appState.setInputSource(for: display, code: source.code)
-                        } label: {
-                            if ddc.currentInputSource == source.code {
-                                Label(source.name, systemImage: "checkmark")
-                            } else {
-                                Text(source.name)
-                            }
-                        }
+                NativeCapsuleMenu(
+                    leadingIcon: "cable.connector",
+                    value: shortInputLabel(sourceName),
+                    chevronName: "chevron.down",
+                    height: 27,
+                    isCapsule: true,
+                    fontSize: 11.5,
+                    options: inputSources.map { source in
+                        NativeMenuOption(
+                            id: "\(source.code)",
+                            title: source.name,
+                            isSelected: ddc.currentInputSource == source.code
+                        )
                     }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "cable.connector")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.secondary)
-                        Text(shortInputLabel(sourceName))
-                            .font(.system(size: 11, weight: .medium))
-                            .fixedSize(horizontal: true, vertical: false)
+                ) { selectedID in
+                    if let code = UInt16(selectedID) {
+                        appState.setInputSource(for: display, code: code)
                     }
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .background(cardBackground, in: Capsule())
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
+            }
             }
         }
     }
@@ -467,6 +629,139 @@ struct MenuBarPopoverView: View {
     private func shortInputLabel(_ name: String) -> String {
         name.replacingOccurrences(of: "DisplayPort ", with: "DP ")
             .replacingOccurrences(of: "USB-C / DP Alt", with: "USB-C")
+    }
+
+    // MARK: - Shared Multi-Display Resolution Card (shown when Resolution Sync is ON for a synced display)
+
+    private func sharedResolutionCard() -> some View {
+        let group = appState.activeSyncDisplays
+        let allShared = AppState.sharedResolutions(across: group)
+        let hiDPIOnly = allShared.filter { $0.isHiDPI || $0.isAllCurrent }
+        let pool = hiDPIOnly.isEmpty ? allShared : hiDPIOnly
+
+        var priorityKeys = Set<String>()
+        for d in group {
+            for key in settings.effectiveQuickResolutionKeys(for: d) {
+                priorityKeys.insert(key)
+            }
+            for rec in HiDPIRecommendationEngine.recommend(for: d) {
+                priorityKeys.insert("\(rec.width)x\(rec.height)_hidpi")
+            }
+        }
+
+        let topShared = Array(
+            pool.sorted { lhs, rhs in
+                if lhs.isAllCurrent != rhs.isAllCurrent { return lhs.isAllCurrent && !rhs.isAllCurrent }
+                let lp = priorityKeys.contains(lhs.id)
+                let rp = priorityKeys.contains(rhs.id)
+                if lp != rp { return lp && !rp }
+                if lhs.isHiDPI != rhs.isHiDPI { return lhs.isHiDPI && !rhs.isHiDPI }
+                if lhs.width != rhs.width { return lhs.width > rhs.width }
+                return lhs.height > rhs.height
+            }.prefix(AppSettings.maxQuickResolutions)
+        )
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: "link")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text(l10n.localized("pop.shared_clarity_title"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    onOpenSettings()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        NotificationCenter.default.post(name: .nanoDisplayOpenMultiDisplayTab, object: nil)
+                    }
+                } label: {
+                    Text(l10n.localized("pop.manage_sync"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if topShared.isEmpty {
+                Text(l10n.localized("multi.shared_empty"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            } else {
+                VStack(spacing: 3) {
+                    ForEach(topShared) { item in
+                        Button {
+                            appState.switchAllDisplaysToSharedResolution(
+                                width: item.width,
+                                height: item.height,
+                                isHiDPI: item.isHiDPI
+                            )
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(item.resolutionLabel)
+                                    .font(.system(size: 12.5, weight: item.isAllCurrent ? .semibold : .regular).monospacedDigit())
+                                    .foregroundStyle(item.isAllCurrent ? Color.accentColor : .primary)
+                                    .fixedSize(horizontal: true, vertical: false)
+
+                                if item.isHiDPI {
+                                    Text("HiDPI")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .padding(.horizontal, 5.5)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color.accentColor.opacity(0.13), in: Capsule())
+                                        .foregroundStyle(Color.accentColor)
+                                }
+
+                                HStack(spacing: 2.5) {
+                                    Image(systemName: "link")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                    Text(l10n.localized("pop.res_shared_badge"))
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.green.opacity(colorScheme == .dark ? 0.20 : 0.13), in: Capsule())
+                                .foregroundStyle(.green)
+
+                                Spacer()
+
+                                if item.isAllCurrent {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(
+                                        item.isAllCurrent
+                                            ? Color.accentColor.opacity(0.12)
+                                            : (hoveredModeID == item.id ? Color.primary.opacity(0.06) : Color.clear)
+                                    )
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { hovering in
+                            hoveredModeID = hovering ? item.id : (hoveredModeID == item.id ? nil : hoveredModeID)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
     }
 
     // MARK: - Resolution Card with Direct Inline Customization
@@ -477,25 +772,31 @@ struct MenuBarPopoverView: View {
         let isCustomMode = settings.isUsingCustomQuickResolutions(for: display)
         let pinnedCount = settings.effectiveQuickResolutionKeys(for: display).count
         let atQuickLimit = pinnedCount >= AppSettings.maxQuickResolutions
+        let customHiDPIKeys = HiDPIOverrideManager.userCustomHiDPIKeys(
+            for: display,
+            summary: appState.overrideSummary(for: display.id)
+        )
         let filteredModes = quickModes(
             for: display,
             preferredHz: currentHz,
             recommendations: recs,
-            includeAll: isEditingQuickResolutions || showAllQuickResolutions
+            userCustomKeys: customHiDPIKeys,
+            includeAll: isManagingResolutions,
+            searchQuery: isManagingResolutions ? resolutionSearchText : ""
         )
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                if isEditingQuickResolutions {
-                    Text("自定义清晰度")
-                        .font(.system(size: 10.5, weight: .semibold))
+                if isManagingResolutions {
+                    Text(l10n.localized("pop.manage_quick"))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: true, vertical: false)
 
                     Text("\(pinnedCount)/\(AppSettings.maxQuickResolutions)")
-                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                         .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 5.5)
                         .padding(.vertical, 1)
                         .background(
                             (atQuickLimit ? Color.orange : Color.accentColor).opacity(0.14),
@@ -503,70 +804,53 @@ struct MenuBarPopoverView: View {
                         )
                         .foregroundStyle(atQuickLimit ? .orange : Color.accentColor)
                 } else {
-                    Text(isCustomMode ? "快捷清晰度" : "清晰度与缩放")
-                        .font(.system(size: 10.5, weight: .semibold))
+                    Text(isCustomMode ? l10n.localized("pop.quick_clarity") : l10n.localized("pop.clarity_and_scale"))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: true, vertical: false)
                 }
 
                 Spacer(minLength: 4)
 
-                if isEditingQuickResolutions {
-                    Button {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                if isManagingResolutions {
+                    if isCustomMode {
+                        Button {
+                            NSApp.keyWindow?.makeFirstResponder(nil)
                             settings.setUseCustomQuickResolutions(false, for: display)
-                            isEditingQuickResolutions = false
-                            showAllQuickResolutions = false
+                            isManagingResolutions = false
+                            resolutionSearchText = ""
                             quickEditHintText = nil
+                            appState.onLayoutAffectingStateChanged?()
+                        } label: {
+                            Text(l10n.localized("pop.restore_rec"))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                        appState.onLayoutAffectingStateChanged?()
-                    } label: {
-                        Text("恢复推荐")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: true, vertical: false)
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
 
                     Button {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                            isEditingQuickResolutions = false
-                            quickEditHintText = nil
-                        }
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                        isManagingResolutions = false
+                        resolutionSearchText = ""
+                        quickEditHintText = nil
                         appState.onLayoutAffectingStateChanged?()
                     } label: {
-                        Text("完成")
-                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(l10n.localized("pop.done"))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(Color.accentColor)
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.plain)
                 } else {
                     Button {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                            if !settings.isUsingCustomQuickResolutions(for: display) {
-                                settings.setUseCustomQuickResolutions(true, for: display)
-                            }
-                            isEditingQuickResolutions = true
-                            quickEditHintText = nil
-                        }
+                        isManagingResolutions = true
+                        quickEditHintText = nil
                         appState.onLayoutAffectingStateChanged?()
                     } label: {
-                        Text("自定义")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                            showAllQuickResolutions.toggle()
-                        }
-                        appState.onLayoutAffectingStateChanged?()
-                    } label: {
-                        Text(showAllQuickResolutions ? "收起" : "全部")
-                            .font(.system(size: 10.5, weight: .medium))
+                        Text(l10n.localized("pop.more"))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Color.accentColor)
                             .fixedSize(horizontal: true, vertical: false)
                     }
@@ -574,7 +858,54 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            if isEditingQuickResolutions, let hint = quickEditHintText {
+            if isManagingResolutions {
+                let hasMultipleHiDPI = Set(display.availableModes.filter(\.isHiDPI).map(\.resolutionKey)).count > 1
+                let onlyHiDPIActive = settings.isOnlyHiDPI(for: display)
+                HStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        TextField(l10n.localized("pop.search_short_placeholder"), text: $resolutionSearchText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11.5))
+                        if !resolutionSearchText.isEmpty {
+                            Button {
+                                resolutionSearchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                    if hasMultipleHiDPI {
+                        Button {
+                            settings.setOnlyHiDPI(!onlyHiDPIActive, for: display)
+                        } label: {
+                            Text(l10n.localized("pop.only_hidpi_short"))
+                                .font(.system(size: 10.5, weight: onlyHiDPIActive ? .semibold : .medium))
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(
+                                    onlyHiDPIActive ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.055),
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                )
+                                .foregroundStyle(onlyHiDPIActive ? Color.accentColor : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(onlyHiDPIActive ? "当前仅显示 HiDPI 清晰模式（与设置页同步），点此显示全部含非 HiDPI 分辨率" : "当前显示全部分辨率含非 HiDPI（与设置页同步），点此仅显示 HiDPI")
+                    }
+                }
+            }
+
+            if isManagingResolutions, let hint = quickEditHintText {
                 HStack(spacing: 5) {
                     Image(systemName: "exclamationmark.circle.fill")
                         .font(.system(size: 10.5))
@@ -588,106 +919,141 @@ struct MenuBarPopoverView: View {
                 .padding(.vertical, 5)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
             ScrollView(showsIndicators: false) {
-                VStack(spacing: 3) {
+                LazyVStack(spacing: 3) {
                     ForEach(filteredModes) { mode in
-                        let rec = HiDPIRecommendationEngine.matchingRecommendation(for: mode, in: recs)
+                        let rec = HiDPIRecommendationEngine.matchingRecommendation(for: mode, in: display, recommendations: recs)
                         let isHovered = hoveredModeID == mode.id
                         let isPinned = settings.isPinnedToMenuBar(mode, for: display)
-                        let dimmedByCap = isEditingQuickResolutions && atQuickLimit && !isPinned
+                        let dimmedByCap = isManagingResolutions && atQuickLimit && !isPinned
 
-                        Button {
-                            if isEditingQuickResolutions {
-                                let result = settings.togglePinnedToMenuBar(mode, for: display)
-                                withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                        HStack(spacing: 6) {
+                            if isManagingResolutions {
+                                Button {
+                                    let result = settings.togglePinnedToMenuBar(mode, for: display)
                                     switch result {
                                     case .limitReached:
-                                        triggerQuickEditHint("最多保留 \(AppSettings.maxQuickResolutions) 项，请先取消一项再选新的")
+                                        triggerQuickEditHint("菜单栏快捷项最多保留 \(AppSettings.maxQuickResolutions) 个，请先取消勾选一个")
                                     case .lockedCurrent:
-                                        triggerQuickEditHint("当前正在使用的分辨率会固定保留")
+                                        triggerQuickEditHint("当前正在使用的固定项不可直接取消")
                                     case .added, .removed:
                                         quickEditHintText = nil
                                     }
-                                }
-                            } else {
-                                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                    appState.switchMode(display: display, to: mode)
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                if isEditingQuickResolutions {
-                                    if mode.isCurrent {
+                                } label: {
+                                    if mode.isCurrent && isPinned {
                                         Image(systemName: "lock.fill")
                                             .font(.system(size: 10.5))
                                             .foregroundStyle(Color.accentColor.opacity(0.8))
-                                            .frame(width: 13)
+                                            .frame(width: 16, height: 18)
                                     } else {
                                         Image(systemName: isPinned ? "checkmark.square.fill" : "square")
                                             .font(.system(size: 12.5))
                                             .foregroundStyle(isPinned ? Color.accentColor : (dimmedByCap ? Color.secondary.opacity(0.45) : .secondary))
-                                            .frame(width: 13)
+                                            .frame(width: 16, height: 18)
                                     }
                                 }
+                                .buttonStyle(.plain)
+                                .help(isPinned ? "从菜单栏快捷列表中移除" : "固定到菜单栏快捷列表（最多 4 项）")
+                            }
 
-                                Text(mode.resolutionLabel)
-                                    .font(.system(size: 12, weight: mode.isCurrent ? .semibold : .regular).monospacedDigit())
-                                    .foregroundStyle(
-                                        mode.isCurrent && !isEditingQuickResolutions
-                                            ? Color.accentColor
-                                            : (dimmedByCap ? Color.primary.opacity(0.55) : .primary)
-                                    )
-                                    .fixedSize(horizontal: true, vertical: false)
-
-                                if let rec {
-                                    Text(shortTag(rec.tag))
-                                        .font(.system(size: 9, weight: .semibold))
+                            Button {
+                                appState.switchMode(display: display, to: mode)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(mode.resolutionLabel)
+                                        .font(.system(size: 12.5, weight: mode.isCurrent ? .semibold : .regular).monospacedDigit())
+                                        .foregroundStyle(
+                                            mode.isCurrent
+                                                ? Color.accentColor
+                                                : .primary
+                                        )
                                         .fixedSize(horizontal: true, vertical: false)
-                                        .padding(.horizontal, 5)
+
+                                    if mode.isHiDPI {
+                                        Text("HiDPI")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .padding(.horizontal, 5.5)
+                                            .padding(.vertical, 1.5)
+                                            .background(Color.accentColor.opacity(0.13), in: Capsule())
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+
+                                    if let rec {
+                                        Text(rec.tag.localizedShortTitle)
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .padding(.horizontal, 5.5)
+                                            .padding(.vertical, 1.5)
+                                            .background(
+                                                (rec.tag == .optimal ? Color.green : Color.accentColor).opacity(0.14),
+                                                in: Capsule()
+                                            )
+                                            .foregroundStyle(rec.tag == .optimal ? Color.green : Color.accentColor)
+                                    } else if customHiDPIKeys.contains(mode.resolutionKey) {
+                                        Text(l10n.localized("res.custom_badge"))
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .padding(.horizontal, 5.5)
+                                            .padding(.vertical, 1.5)
+                                            .background(Color.purple.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(.purple)
+                                    }
+
+                                    if settings.syncAllDisplays && settings.syncResolution && appState.displays.count > 1 {
+                                        let isShared = AppState.isModeSharedAcrossAllDisplays(mode, displays: appState.displays)
+                                        HStack(spacing: 2.5) {
+                                            if isShared {
+                                                Image(systemName: "link")
+                                                    .font(.system(size: 8.5, weight: .bold))
+                                            }
+                                            Text(l10n.localized(isShared ? "pop.res_shared_badge" : "pop.res_single_badge"))
+                                                .font(.system(size: 10, weight: isShared ? .semibold : .medium))
+                                                .fixedSize(horizontal: true, vertical: false)
+                                        }
+                                        .padding(.horizontal, 5.5)
                                         .padding(.vertical, 1.5)
                                         .background(
-                                            (rec.tag == .optimal ? Color.green : Color.accentColor).opacity(0.14),
+                                            isShared
+                                                ? Color.green.opacity(colorScheme == .dark ? 0.20 : 0.13)
+                                                : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06),
                                             in: Capsule()
                                         )
-                                        .foregroundStyle(rec.tag == .optimal ? Color.green : Color.accentColor)
-                                }
+                                        .foregroundStyle(isShared ? Color.green : Color.secondary)
+                                        .help(l10n.localized(isShared ? "pop.res_shared_help" : "pop.res_single_help"))
+                                    }
 
-                                Spacer()
+                                    Spacer()
 
-                                if !isEditingQuickResolutions && mode.isCurrent {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(Color.accentColor)
-                                } else if isEditingQuickResolutions && mode.isCurrent {
-                                    Text("当前")
-                                        .font(.system(size: 9.5, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: true, vertical: false)
+                                    if mode.isCurrent {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
                                 }
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(
-                                        (!isEditingQuickResolutions && mode.isCurrent)
-                                            ? Color.accentColor.opacity(0.12)
-                                            : (isHovered ? Color.primary.opacity(0.06) : Color.clear)
-                                    )
-                            )
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(
+                                    mode.isCurrent
+                                        ? Color.accentColor.opacity(0.12)
+                                        : (isHovered ? Color.primary.opacity(0.06) : Color.clear)
+                                )
+                        )
                         .onHover { hovering in
                             hoveredModeID = hovering ? mode.id : (hoveredModeID == mode.id ? nil : hoveredModeID)
                         }
                     }
                 }
             }
-            .frame(height: min(CGFloat(max(filteredModes.count, 1)) * 29 + 4, (isEditingQuickResolutions || showAllQuickResolutions) ? 204 : 124))
+            .frame(height: isManagingResolutions ? 210 : CGFloat(max(filteredModes.count, 1)) * 32 + 2)
         }
         .padding(10)
         .background(cardBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
@@ -713,6 +1079,7 @@ struct MenuBarPopoverView: View {
         case .pixelPerfect: return "点对点"
         case .comfortable: return "大字"
         case .spacious: return "宽敞"
+        case .moreSpace: return "更多空间"
         case .nativeSpace: return "最大视野"
         }
     }
@@ -720,35 +1087,92 @@ struct MenuBarPopoverView: View {
     // MARK: - Footer
 
     private var footerSection: some View {
-        HStack {
+        HStack(spacing: 6) {
             Button {
                 onOpenSettings()
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 10.5))
-                    Text("设置")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 11))
+                    Text(l10n.localized("pop.settings"))
+                        .font(.system(size: 12, weight: .medium))
                         .fixedSize(horizontal: true, vertical: false)
                 }
-                .foregroundStyle(.primary.opacity(0.85))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4.5)
+                .foregroundStyle(.primary.opacity(0.88))
+                .padding(.horizontal, 10.5)
+                .padding(.vertical, 5)
                 .background(cardBackground, in: Capsule())
             }
             .buttonStyle(.plain)
 
-            Spacer()
+            Spacer(minLength: 4)
+
+            if case .available(let info) = updater.state {
+                Button {
+                    updater.shouldFocusUpdateSection = true
+                    NotificationCenter.default.post(name: .nanoDisplayOpenUpdatesTab, object: nil)
+                    onOpenSettings()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(l10n.localized("pop.new_version_pill_fmt", info.version))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 9.5)
+                    .padding(.vertical, 5)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            } else if case .paused(let info, _, _, _, let canResume, _) = updater.state {
+                Button {
+                    updater.shouldFocusUpdateSection = true
+                    NotificationCenter.default.post(name: .nanoDisplayOpenUpdatesTab, object: nil)
+                    onOpenSettings()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "pause.circle.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(canResume ? l10n.localized("pop.resume_pill_fmt", info.version) : l10n.localized("pop.redownload_pill_fmt", info.version))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 9.5)
+                    .padding(.vertical, 5)
+                    .background(Color.orange.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            } else if case .readyToInstall(let info, let path) = updater.state {
+                Button {
+                    updater.openDMGAndQuit(info: info, at: path)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(l10n.localized("pop.install_pill_fmt", info.version))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 9.5)
+                    .padding(.vertical, 5)
+                    .background(Color.green.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
 
             Button {
                 NSApplication.shared.terminate(nil)
             } label: {
-                Text("退出")
-                    .font(.system(size: 11.5))
+                Text(l10n.localized("pop.quit"))
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 4.5)
             }
             .buttonStyle(.plain)
         }
@@ -781,14 +1205,17 @@ struct MenuBarPopoverView: View {
         for display: DisplayInfo,
         preferredHz: Int?,
         recommendations: [HiDPIRecommendation],
-        includeAll: Bool
+        userCustomKeys: Set<String> = [],
+        includeAll: Bool,
+        searchQuery: String = ""
     ) -> [DisplayModeItem] {
+        let effectiveKeys = settings.effectiveQuickResolutionKeys(for: display)
+        let pinnedSet = Set(effectiveKeys)
+
         var candidates = display.availableModes
-        if settings.menuBarOnlyHiDPI {
-            let hidpiOnly = candidates.filter { $0.isHiDPI }
-            if !hidpiOnly.isEmpty {
-                candidates = hidpiOnly
-            }
+        if settings.isOnlyHiDPI(for: display) {
+            // Always preserve resolutions the user explicitly pinned (even LoDPI) or is currently using
+            candidates = candidates.filter { $0.isHiDPI || $0.isCurrent || pinnedSet.contains($0.resolutionKey) }
         }
 
         let preferredVRR = display.currentMode?.isVRR ?? false
@@ -818,8 +1245,6 @@ struct MenuBarPopoverView: View {
             }
         }
 
-        let effectiveKeys = settings.effectiveQuickResolutionKeys(for: display)
-
         var priorityByKey: [String: Int] = [:]
         for rec in recommendations {
             if let matched = HiDPIRecommendationEngine.bestMatchingMode(for: rec, in: display) {
@@ -835,17 +1260,25 @@ struct MenuBarPopoverView: View {
             let lPri = priorityByKey[lhs.resolutionKey] ?? Int.max
             let rPri = priorityByKey[rhs.resolutionKey] ?? Int.max
             if lPri != rPri { return lPri < rPri }
-            if lhs.isCurrent != rhs.isCurrent { return lhs.isCurrent }
+            let lCustom = userCustomKeys.contains(lhs.resolutionKey)
+            let rCustom = userCustomKeys.contains(rhs.resolutionKey)
+            if lCustom != rCustom { return lCustom }
             if lhs.width != rhs.width { return lhs.width > rhs.width }
-            return lhs.height > rhs.height
+            if lhs.height != rhs.height { return lhs.height > rhs.height }
+            if lhs.isHiDPI != rhs.isHiDPI { return lhs.isHiDPI }
+            return lhs.refreshRate > rhs.refreshRate
         }
 
         if !includeAll {
             let activeSet = Set(effectiveKeys)
+            // Strictly show ONLY the user's <= 4 pinned quick resolutions when collapsed (never cram a 5th row
+            // or half-clip the list; the active resolution is always displayed in the top header card).
             let filtered = list.filter { activeSet.contains($0.resolutionKey) }
             if !filtered.isEmpty {
-                list = filtered
+                list = Array(filtered.prefix(AppSettings.maxQuickResolutions))
             }
+        } else if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            list = list.filter { $0.matchesSearchQuery(searchQuery) }
         }
         return list
     }

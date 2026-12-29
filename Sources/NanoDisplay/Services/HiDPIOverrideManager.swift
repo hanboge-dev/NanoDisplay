@@ -123,19 +123,55 @@ public final class HiDPIOverrideManager {
     public static func generateSmoothScalingHiDPI(nativeWidth: Int, nativeHeight: Int) -> [CustomHiDPIEntry] {
         guard nativeWidth >= 1280, nativeHeight >= 720 else { return [] }
         let aspect = Double(nativeHeight) / Double(nativeWidth)
-        let minWidth = max(1280, Int((Double(nativeWidth) * 0.5).rounded()))
+        let minWidth = max(1024, Int((Double(nativeWidth) * 0.40).rounded()))
         let maxWidth = nativeWidth
 
         var entries: [CustomHiDPIEntry] = []
         var w = (minWidth / 16) * 16
         while w <= maxWidth {
-            let h = Int((Double(w) * aspect).rounded())
-            if w >= 1280 && h >= 720 {
+            let h = Int((Double(w) * aspect / 2.0).rounded()) * 2
+            if w >= 1024 && h >= 576 {
                 entries.append(CustomHiDPIEntry(width: w, height: h, isHiDPI: true))
             }
             w += 16
         }
         return entries
+    }
+
+    /// Returns `true` when `entry` matches an auto-generated smooth-scaling step (including legacy odd-height
+    /// rounding within ±1 px) so hand-added user custom resolutions can be cleanly separated and surfaced first.
+    public static func isAutoSmoothScalingEntry(_ entry: CustomHiDPIEntry, nativeWidth: Int, nativeHeight: Int) -> Bool {
+        guard entry.isHiDPI, nativeWidth >= 1280, nativeHeight >= 720 else { return false }
+        let minSmoothW = max(1024, (Int((Double(nativeWidth) * 0.40).rounded()) / 16) * 16)
+        guard entry.width >= minSmoothW, entry.width <= nativeWidth, entry.width % 16 == 0 else { return false }
+        let expectedH = (Double(entry.width) * Double(nativeHeight) / Double(nativeWidth)).rounded()
+        return abs(Double(entry.height) - expectedH) <= 1.0
+    }
+
+    /// Extracts resolution keys (e.g. `"1111x1111_hidpi"`) that the user explicitly added as custom HiDPI
+    /// entries — excluding auto-generated smooth-scaling steps and the display's 4 standard recommendations.
+    public static func userCustomHiDPIKeys(for display: DisplayInfo, summary: OverrideFileSummary?) -> Set<String> {
+        guard let summary, summary.fileExists, !summary.hiDPIResolutions.isEmpty else { return [] }
+        let recs = HiDPIRecommendationEngine.recommend(for: display)
+        var recKeys = Set<String>()
+        for rec in recs {
+            recKeys.insert("\(rec.width)x\(rec.height)_hidpi")
+            if let matched = HiDPIRecommendationEngine.bestMatchingMode(for: rec, in: display) {
+                recKeys.insert(matched.resolutionKey)
+            }
+        }
+
+        var result = Set<String>()
+        for entry in summary.hiDPIResolutions {
+            let key = "\(entry.width)x\(entry.height)_hidpi"
+            if recKeys.contains(key) { continue }
+            if summary.looksLikeSmoothScaling,
+               isAutoSmoothScalingEntry(entry, nativeWidth: display.nativePixelWidth, nativeHeight: display.nativePixelHeight) {
+                continue
+            }
+            result.insert(key)
+        }
+        return result
     }
 
     public static func buildOverridePlistData(
@@ -214,6 +250,45 @@ public final class HiDPIOverrideManager {
         mkdir -p '\(targetDir)' && cp '\(tempURL.path)' '\(targetFile)' && chmod 644 '\(targetFile)' && chown root:wheel '\(targetFile)'
         """
         try runPrivilegedShell(shellCmd)
+    }
+
+    /// Writes HiDPI override plists for multiple displays in a SINGLE administrator privilege prompt.
+    public func applyBatchOverrides(
+        _ targets: [(display: DisplayInfo, entries: [CustomHiDPIEntry], includeSmoothScaling: Bool)]
+    ) throws {
+        guard !targets.isEmpty else { return }
+        var tempURLs: [URL] = []
+        var commands: [String] = []
+        defer {
+            for url in tempURLs {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+
+        for item in targets {
+            let plistData = try Self.buildOverridePlistData(
+                vendorID: item.display.vendorID,
+                productID: item.display.productID,
+                entries: item.entries,
+                includeSmoothScaling: item.includeSmoothScaling,
+                nativeWidth: item.display.nativePixelWidth,
+                nativeHeight: item.display.nativePixelHeight
+            )
+            backupExistingOverrideIfNeeded(for: item.display)
+
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("NanoDisplay-override-\(UUID().uuidString).plist")
+            try plistData.write(to: tempURL, options: .atomic)
+            tempURLs.append(tempURL)
+
+            let targetDir = "/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-\(item.display.vendorHex)"
+            let targetFile = "\(targetDir)/DisplayProductID-\(item.display.productHex)"
+            commands.append(
+                "mkdir -p '\(targetDir)' && cp '\(tempURL.path)' '\(targetFile)' && chmod 644 '\(targetFile)' && chown root:wheel '\(targetFile)'"
+            )
+        }
+
+        try runPrivilegedShell(commands.joined(separator: " && "))
     }
 
     public func removeOverride(for display: DisplayInfo) throws {

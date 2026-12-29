@@ -24,9 +24,15 @@ SWIFT_FLAGS=(
     --config-path /tmp/dl-swiftpm
     --security-path /tmp/dl-swiftpm
 )
-swift build "${SWIFT_FLAGS[@]}"
 
-BIN_PATH="$(swift build "${SWIFT_FLAGS[@]}" --show-bin-path)/$APP_NAME"
+if [[ "${BUILD_UNIVERSAL:-0}" == "1" ]]; then
+    echo "    Building Universal binary (arm64 + x86_64)..."
+    swift build "${SWIFT_FLAGS[@]}" --arch arm64 --arch x86_64
+    BIN_PATH="$(swift build "${SWIFT_FLAGS[@]}" --arch arm64 --arch x86_64 --show-bin-path)/$APP_NAME"
+else
+    swift build "${SWIFT_FLAGS[@]}"
+    BIN_PATH="$(swift build "${SWIFT_FLAGS[@]}" --show-bin-path)/$APP_NAME"
+fi
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "Error: Binary not found at $BIN_PATH" >&2
     exit 1
@@ -248,6 +254,13 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh_CN</string>
+        <string>zh_TW</string>
+        <string>en</string>
+        <string>ja</string>
+    </array>
     <key>CFBundleExecutable</key>
     <string>NanoDisplay</string>
     <key>CFBundleIconFile</key>
@@ -263,9 +276,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.0.1</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>

@@ -9,10 +9,14 @@ struct ControlCenterSlider: View {
     var isDimmed: Bool = false
     var muteAtLowerEdge: Bool = false
     var barHeight: CGFloat = 24
+    var titleFontSize: CGFloat = 11.5
     var onIconTap: (() -> Void)? = nil
     let onChange: (Int) -> Void
 
     @State private var isDragging = false
+    @State private var startedOnIcon = false
+    @State private var hasDragged = false
+    @ObservedObject private var l10n = LocalizationManager.shared
     @Environment(\.colorScheme) private var colorScheme
 
     private var fraction: CGFloat {
@@ -28,12 +32,12 @@ struct ControlCenterSlider: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Text(title)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: titleFontSize, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Text(isDimmed ? "已静音" : "\(value)%")
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                Text(isDimmed ? l10n.localized("slider.muted") : "\(value)%")
+                    .font(.system(size: titleFontSize, weight: .medium).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: true, vertical: false)
                     .contentTransition(.numericText())
@@ -60,7 +64,7 @@ struct ControlCenterSlider: View {
                         .frame(width: fillWidth)
                         .animation(isDragging ? nil : .spring(response: 0.22, dampingFraction: 0.85), value: fillWidth)
 
-                    // Icon tucked inside the left cap
+                    // Icon tucked inside the left cap (tapping cleanly triggers onIconTap without drag conflict)
                     Image(systemName: icon)
                         .font(.system(size: barHeight * 0.46, weight: .semibold))
                         .foregroundStyle(
@@ -69,10 +73,7 @@ struct ControlCenterSlider: View {
                                 : (colorScheme == .dark ? Color.black.opacity(0.78) : Color.black.opacity(0.68))
                         )
                         .frame(width: h, height: h)
-                        .contentShape(Circle())
-                        .onTapGesture {
-                            onIconTap?()
-                        }
+                        .allowsHitTesting(false)
                 }
                 .overlay(
                     Capsule()
@@ -82,14 +83,22 @@ struct ControlCenterSlider: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { drag in
-                            isDragging = true
+                            if !isDragging {
+                                isDragging = true
+                                startedOnIcon = (onIconTap != nil && drag.startLocation.x <= h + 2)
+                                hasDragged = false
+                            }
+                            if startedOnIcon && !hasDragged && abs(drag.translation.width) < 3.5 {
+                                return
+                            }
+                            hasDragged = true
                             let usable = max(w - h, 1)
                             let raw = (drag.location.x - h / 2) / usable
                             let clamped = min(max(raw, 0), 1)
                             let next: Int
-                            if muteAtLowerEdge && clamped <= 0.015 {
+                            if muteAtLowerEdge && clamped <= 0.035 {
                                 next = 0
-                            } else if clamped <= 0.015 {
+                            } else if clamped <= 0.035 {
                                 next = range.lowerBound
                             } else if clamped >= 0.985 {
                                 next = range.upperBound
@@ -102,7 +111,12 @@ struct ControlCenterSlider: View {
                             }
                         }
                         .onEnded { _ in
+                            if startedOnIcon && !hasDragged {
+                                onIconTap?()
+                            }
                             isDragging = false
+                            startedOnIcon = false
+                            hasDragged = false
                         }
                 )
             }

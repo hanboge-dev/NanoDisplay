@@ -4,7 +4,38 @@ import CoreAudio
 public final class CoreAudioMonitor {
     public static let shared = CoreAudioMonitor()
 
+    private let listenerQueue = DispatchQueue(label: "local.nanodisplay.coreaudio.listener", qos: .utility)
+    private var isObservingAudio = false
+
     private init() {}
+
+    /// Observes macOS default audio output & device list changes off the main thread so MediaKeyController
+    /// can always rely on a zero-blocking cached routing snapshot.
+    public func startObservingDefaultOutputChange(_ handler: @escaping () -> Void) {
+        guard !isObservingAudio else { return }
+        isObservingAudio = true
+
+        let selectors: [AudioObjectPropertySelector] = [
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioHardwarePropertyDevices
+        ]
+        for sel in selectors {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: sel,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectAddPropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &addr,
+                listenerQueue
+            ) { _, _ in
+                DispatchQueue.main.async {
+                    handler()
+                }
+            }
+        }
+    }
 
     public struct OutputDeviceInfo: Identifiable, Equatable {
         public let id: AudioDeviceID
@@ -12,7 +43,11 @@ public final class CoreAudioMonitor {
         public let isDisplayAudio: Bool
         public let hasNativeVolumeControl: Bool
         public let isDefault: Bool
-        public let transportLabel: String
+        public let transportKey: String
+
+        public var transportLabel: String {
+            L(transportKey)
+        }
     }
 
     public func listOutputDevices() -> [OutputDeviceInfo] {
@@ -121,16 +156,16 @@ public final class CoreAudioMonitor {
         let isDisplayAudio = (transport == kAudioDeviceTransportTypeDisplayPort)
             || (transport == kAudioDeviceTransportTypeHDMI)
 
-        let transportLabel: String
+        let transportKey: String
         switch transport {
-        case kAudioDeviceTransportTypeDisplayPort: transportLabel = "DisplayPort 显示器"
-        case kAudioDeviceTransportTypeHDMI: transportLabel = "HDMI 显示器"
-        case kAudioDeviceTransportTypeBuiltIn: transportLabel = "内置扬声器 / 耳机孔"
-        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: transportLabel = "蓝牙音频"
-        case kAudioDeviceTransportTypeUSB: transportLabel = "USB 音频"
-        case kAudioDeviceTransportTypeAirPlay: transportLabel = "隔空播放"
-        case kAudioDeviceTransportTypeVirtual: transportLabel = "虚拟音频"
-        default: transportLabel = "外接音频"
+        case kAudioDeviceTransportTypeDisplayPort: transportKey = "sound.transport.dp"
+        case kAudioDeviceTransportTypeHDMI: transportKey = "sound.transport.hdmi"
+        case kAudioDeviceTransportTypeBuiltIn: transportKey = "sound.transport.builtin"
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: transportKey = "sound.transport.bluetooth"
+        case kAudioDeviceTransportTypeUSB: transportKey = "sound.transport.usb"
+        case kAudioDeviceTransportTypeAirPlay: transportKey = "sound.transport.airplay"
+        case kAudioDeviceTransportTypeVirtual: transportKey = "sound.transport.virtual"
+        default: transportKey = "sound.transport.external"
         }
 
         let hasNativeVol = nativeVolumeElement(for: devID) != nil
@@ -141,7 +176,7 @@ public final class CoreAudioMonitor {
             isDisplayAudio: isDisplayAudio,
             hasNativeVolumeControl: hasNativeVol,
             isDefault: isDefault,
-            transportLabel: transportLabel
+            transportKey: transportKey
         )
     }
 

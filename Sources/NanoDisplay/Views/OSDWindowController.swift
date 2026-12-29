@@ -112,12 +112,14 @@ private struct OSDGlassContentView: View {
     }
 }
 
-/// Fallback frosted capsule for macOS 14–15 where NSGlassEffectView is unavailable.
+/// Fallback frosted capsule for macOS 14–15 (and "Classic Frosted" mode) with crisp high-contrast dark smoky glass
+/// so white speaker icon & 16-segment ticks stay razor-sharp on bright white windows AND dark wallpapers alike.
 private struct LegacyVisualEffectBackground: NSViewRepresentable {
     let cornerRadius: CGFloat
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let v = NSVisualEffectView()
+        v.appearance = NSAppearance(named: .vibrantDark)
         v.material = .hudWindow
         v.blendingMode = .behindWindow
         v.state = .active
@@ -128,20 +130,35 @@ private struct LegacyVisualEffectBackground: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.appearance = NSAppearance(named: .vibrantDark)
         nsView.layer?.cornerRadius = cornerRadius
     }
 }
 
 private struct LegacyOSDPillView: View {
     @ObservedObject var model: OSDViewModel
+    let edgeInset: CGFloat
 
     var body: some View {
         ZStack {
             LegacyVisualEffectBackground(cornerRadius: model.pillHeight / 2.0)
                 .clipShape(Capsule())
+            Capsule()
+                .fill(Color(white: 0.12).opacity(0.42))
+            Capsule()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.32), Color.white.opacity(0.10)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.85
+                )
             OSDGlassContentView(model: model)
         }
         .frame(width: model.pillWidth, height: model.pillHeight)
+        .shadow(color: Color.black.opacity(0.18), radius: 8, x: 0, y: 3)
+        .padding(edgeInset)
     }
 }
 
@@ -166,6 +183,11 @@ final class OSDWindowController {
     private init() {}
 
     func show(_ kind: OSDKind, fromSegments: Double? = nil, on displayID: CGDirectDisplayID? = nil) {
+        if AppSettings.shared.osdStyle == .off {
+            hideImmediately()
+            return
+        }
+
         let screen = targetScreen(for: displayID) ?? NSScreen.main
         let metrics = layoutMetrics(for: screen)
 
@@ -262,6 +284,28 @@ final class OSDWindowController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.25, execute: item)
     }
 
+    func hideImmediately() {
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+        panel?.alphaValue = 0
+        panel?.orderOut(nil)
+        lastTargetProgress = nil
+    }
+
+    /// Rebuilds the OSD window on next show when the user switches OSD style (auto / classic / off).
+    func reloadStyle() {
+        hideImmediately()
+        panel?.close()
+        panel = nil
+        glassBackgroundView = nil
+    }
+
+    /// Shows a quick volume OSD preview using the currently selected style.
+    func previewOSD() {
+        guard AppSettings.shared.osdStyle != .off else { return }
+        show(.volume(segments: 10, muted: false), fromSegments: 7, on: nil)
+    }
+
     private func triggerBoundaryBounce(offset: CGFloat) {
         withAnimation(.spring(response: 0.14, dampingFraction: 0.7)) {
             viewModel.edgeBounceX = offset
@@ -319,6 +363,7 @@ final class OSDWindowController {
     }
 
     private func updateGlassMetrics(_ metrics: LayoutMetrics) {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = glassBackgroundView as? NSGlassEffectView {
             let inset = Self.glassEdgeInset
             let targetRect = NSRect(x: inset, y: inset, width: metrics.pillWidth, height: metrics.pillHeight)
@@ -327,6 +372,15 @@ final class OSDWindowController {
             }
             glass.cornerRadius = metrics.pillHeight / 2.0
         }
+        #endif
+    }
+
+    private func installLegacyPill(into p: NSPanel) {
+        let hosting = NSHostingController(rootView: LegacyOSDPillView(model: viewModel, edgeInset: Self.glassEdgeInset))
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
+        p.contentViewController = hosting
+        glassBackgroundView = nil
     }
 
     private func ensurePanel(metrics: LayoutMetrics) -> NSPanel {
@@ -347,7 +401,9 @@ final class OSDWindowController {
         p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 1)
         p.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenAuxiliary]
 
-        if #available(macOS 26.0, *) {
+        let preferClassic = (AppSettings.shared.osdStyle == .classic)
+        #if compiler(>=6.2)
+        if !preferClassic, #available(macOS 26.0, *) {
             // Transparent container gives NSGlassEffectView breathing room so left/right semicircular rims are never clipped
             let container = NSView(frame: NSRect(origin: .zero, size: metrics.windowFrame.size))
             container.wantsLayer = true
@@ -373,11 +429,11 @@ final class OSDWindowController {
             p.contentView = container
             glassBackgroundView = glass
         } else {
-            let hosting = NSHostingController(rootView: LegacyOSDPillView(model: viewModel))
-            hosting.view.wantsLayer = true
-            hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
-            p.contentViewController = hosting
+            installLegacyPill(into: p)
         }
+        #else
+        installLegacyPill(into: p)
+        #endif
 
         panel = p
         return p

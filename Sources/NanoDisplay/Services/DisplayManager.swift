@@ -5,12 +5,21 @@ import AppKit
 public final class DisplayManager {
     public static let shared = DisplayManager()
 
-    private var onReconfiguration: (() -> Void)?
+    private var onReconfiguration: ((CGDisplayChangeSummaryFlags) -> Void)?
+    public var onVRRMapUpdated: (() -> Void)?
     private var callbackRegistered = false
+
+    private let nameCacheLock = NSLock()
+    private var lastKnownDisplayNames: [CGDirectDisplayID: String] = [:]
+    private let modeSwitchQueue = DispatchQueue(label: "local.nanodisplay.modeswitch", qos: .userInitiated)
 
     private init() {}
 
-    public func startObservingReconfiguration(_ handler: @escaping () -> Void) {
+    public func invalidateVRRCache() {
+        // Pure CoreGraphics mode inspection has no MonitorPanel cache to invalidate.
+    }
+
+    public func startObservingReconfiguration(_ handler: @escaping (CGDisplayChangeSummaryFlags) -> Void) {
         self.onReconfiguration = handler
         guard !callbackRegistered else { return }
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
@@ -21,7 +30,7 @@ public final class DisplayManager {
             }
             let manager = Unmanaged<DisplayManager>.fromOpaque(userInfo).takeUnretainedValue()
             DispatchQueue.main.async {
-                manager.onReconfiguration?()
+                manager.onReconfiguration?(flags)
             }
         }, userInfo)
         callbackRegistered = true
@@ -49,13 +58,15 @@ public final class DisplayManager {
             let serialNumber = CGDisplaySerialNumber(displayID)
             let isBuiltin = CGDisplayIsBuiltin(displayID) != 0
             let isMain = CGDisplayIsMain(displayID) != 0
+            let isMirrored = CGDisplayIsInMirrorSet(displayID) != 0
+            let rawMirrorMaster = CGDisplayMirrorsDisplay(displayID)
+            let mirrorMasterID: CGDirectDisplayID? = (rawMirrorMaster != kCGNullDirectDisplay) ? rawMirrorMaster : nil
             let physicalSize = CGDisplayScreenSize(displayID)
-            let name = screenNameMap[displayID] ?? (isBuiltin ? "内置显示器" : "外接显示器 #\(displayID)")
+            let name = resolveDisplayName(displayID: displayID, screenNameMap: screenNameMap, isBuiltin: isBuiltin)
 
-            let vrrMap = fetchVRRModeMap(for: displayID)
             let currentCGMode = CGDisplayCopyDisplayMode(displayID)
-            let currentMode = currentCGMode.map { makeModeItem(from: $0, isCurrent: true, isVRR: vrrMap[$0.ioDisplayModeID] ?? false) }
-            let modes = fetchModes(for: displayID, currentCGMode: currentCGMode, currentIsVRR: currentMode?.isVRR ?? false, vrrMap: vrrMap)
+            let currentMode = currentCGMode.map { makeModeItem(from: $0, isCurrent: true) }
+            let modes = fetchModes(for: displayID, currentCGMode: currentCGMode, currentIsVRR: currentMode?.isVRR ?? false)
 
             let nativeMode = modes.first(where: { !$0.isHiDPI }) ?? currentMode
             let nativeW = nativeMode?.pixelWidth ?? currentMode?.pixelWidth ?? 0
@@ -69,6 +80,8 @@ public final class DisplayManager {
                 serialNumber: serialNumber,
                 isBuiltin: isBuiltin,
                 isMain: isMain,
+                isMirrored: isMirrored,
+                mirrorMasterID: mirrorMasterID,
                 physicalSizeMM: physicalSize,
                 currentMode: currentMode,
                 nativePixelWidth: nativeW,
@@ -85,6 +98,26 @@ public final class DisplayManager {
         }
     }
 
+    private func resolveDisplayName(
+        displayID: CGDirectDisplayID,
+        screenNameMap: [CGDirectDisplayID: String],
+        isBuiltin: Bool
+    ) -> String {
+        if let live = screenNameMap[displayID], !live.isEmpty {
+            nameCacheLock.lock()
+            lastKnownDisplayNames[displayID] = live
+            nameCacheLock.unlock()
+            return live
+        }
+        nameCacheLock.lock()
+        let cached = lastKnownDisplayNames[displayID]
+        nameCacheLock.unlock()
+        if let cached, !cached.isEmpty {
+            return cached
+        }
+        return isBuiltin ? "内置显示器" : "外接显示器 #\(displayID)"
+    }
+
     private func buildScreenNameMap() -> [CGDirectDisplayID: String] {
         var map: [CGDirectDisplayID: String] = [:]
         for screen in NSScreen.screens {
@@ -95,34 +128,9 @@ public final class DisplayManager {
         return map
     }
 
-    private func fetchVRRModeMap(for displayID: CGDirectDisplayID) -> [Int32: Bool] {
-        guard let bundle = Bundle(path: "/System/Library/PrivateFrameworks/MonitorPanel.framework"),
-              bundle.load(),
-              let mgrClass = NSClassFromString("MPDisplayMgr") as? NSObject.Type else {
-            return [:]
-        }
-        let mgr = mgrClass.init()
-        guard let displays = mgr.value(forKey: "displays") as? [NSObject] else { return [:] }
-        for display in displays {
-            guard let didNum = display.value(forKey: "displayID") as? NSNumber,
-                  CGDirectDisplayID(didNum.uint32Value) == displayID else { continue }
-            guard let allModes = display.value(forKey: "allModes") as? [NSObject] else { return [:] }
-            var map: [Int32: Bool] = [:]
-            for mode in allModes {
-                if let modeNum = mode.value(forKey: "modeNumber") as? NSNumber {
-                    let refreshStr = (mode.value(forKey: "refreshString") as? String) ?? ""
-                    let isVRR = refreshStr.localizedCaseInsensitiveContains("variable")
-                        || mode.description.contains("variable = YES")
-                    map[modeNum.int32Value] = isVRR
-                }
-            }
-            return map
-        }
-        return [:]
-    }
-
-    private func makeModeItem(from mode: CGDisplayMode, isCurrent: Bool, isVRR: Bool) -> DisplayModeItem {
+    private func makeModeItem(from mode: CGDisplayMode, isCurrent: Bool) -> DisplayModeItem {
         let isHiDPI = mode.pixelWidth > mode.width || mode.pixelHeight > mode.height
+        let isVRR = (mode.ioFlags & 0x40000000) != 0
         let roundedHz = Int(mode.refreshRate.rounded())
         let id = "\(mode.width)x\(mode.height)_\(isHiDPI ? "2x" : "1x")_\(roundedHz)Hz_\(isVRR ? "vrr" : "fix")_\(mode.ioDisplayModeID)"
         return DisplayModeItem(
@@ -144,8 +152,7 @@ public final class DisplayManager {
     private func fetchModes(
         for displayID: CGDirectDisplayID,
         currentCGMode: CGDisplayMode?,
-        currentIsVRR: Bool,
-        vrrMap: [Int32: Bool]
+        currentIsVRR: Bool
     ) -> [DisplayModeItem] {
         let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
         guard let rawModes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode] else {
@@ -170,8 +177,7 @@ public final class DisplayManager {
             guard cgMode.width >= 800, cgMode.height >= 450 else { continue }
 
             let isCurrent = (currentIOModeID != nil && cgMode.ioDisplayModeID == currentIOModeID)
-            let isVRR = vrrMap[cgMode.ioDisplayModeID] ?? false
-            let item = makeModeItem(from: cgMode, isCurrent: isCurrent, isVRR: isVRR)
+            let item = makeModeItem(from: cgMode, isCurrent: isCurrent)
             let key = ModeGroupKey(
                 width: item.width,
                 height: item.height,
@@ -209,9 +215,29 @@ public final class DisplayManager {
         }
     }
 
+    /// Resolves a fresh live CGDisplayMode matching `mode.ioModeID` right before modeset so a stale
+    /// CGDisplayMode captured prior to sleep/reconfiguration can never be handed to WindowServer.
+    private func resolveFreshCGMode(for displayID: CGDirectDisplayID, matching mode: DisplayModeItem) -> CGDisplayMode? {
+        let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
+        if let liveModes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode] {
+            if let exact = liveModes.first(where: { $0.ioDisplayModeID == mode.ioModeID }) {
+                return exact
+            }
+            if let byGeometry = liveModes.first(where: {
+                $0.width == mode.width &&
+                $0.height == mode.height &&
+                ($0.pixelWidth > $0.width) == mode.isHiDPI &&
+                Int($0.refreshRate.rounded()) == mode.roundedRefreshRate
+            }) {
+                return byGeometry
+            }
+        }
+        return mode.cgMode
+    }
+
     @discardableResult
     public func switchDisplay(_ displayID: CGDirectDisplayID, to mode: DisplayModeItem) -> Bool {
-        guard let targetCGMode = mode.cgMode else { return false }
+        guard let targetCGMode = resolveFreshCGMode(for: displayID, matching: mode) else { return false }
 
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else {
@@ -226,5 +252,16 @@ public final class DisplayManager {
 
         let completeErr = CGCompleteDisplayConfiguration(cfg, .permanently)
         return completeErr == .success
+    }
+
+    /// Runs `CGCompleteDisplayConfiguration` strictly off the main thread so HiDPI 2x framebuffer
+    /// reallocation inside WindowServer never stalls SwiftUI / AppKit main-thread event processing.
+    public func switchDisplayAsync(_ displayID: CGDirectDisplayID, to mode: DisplayModeItem, completion: @escaping (Bool) -> Void) {
+        modeSwitchQueue.async { [weak self] in
+            let ok = self?.switchDisplay(displayID, to: mode) ?? false
+            DispatchQueue.main.async {
+                completion(ok)
+            }
+        }
     }
 }
